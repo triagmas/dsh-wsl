@@ -170,7 +170,11 @@ describe.skipIf(skip)('inspection script prefix detection', () => {
     expect(report.installation?.packageDir).toBe(join(npmPrefix, 'lib', 'node_modules', '@deepseek-ai', 'dsh'));
   });
 
-  it('reports an unwritable fallback prefix as readonly', () => {
+  // `test -w` is true for root regardless of the mode, so this case can only say
+  // something when the suite runs unprivileged.
+  const asRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+  it.skipIf(asRoot)('reports an unwritable fallback prefix as readonly', () => {
     // A root-owned fallback prefix still needs `sudo env "PATH=$PATH"` in the
     // install line, so writability has to follow the prefix that was found.
     const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'), packagePrefix: null });
