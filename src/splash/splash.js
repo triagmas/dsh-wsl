@@ -27,7 +27,11 @@ function render(status) {
   actions.hidden = status.state !== 'ERROR';
   // Only an expired session can be repaired with a pasted URL; a collision or a
   // missing runtime must not look like a sign-in problem (issue #58).
-  authorizeForm.hidden = !(status.state === 'ERROR' && status.authRequired);
+  const needsSignIn = status.state === 'ERROR' && status.authRequired === true;
+  authorizeForm.hidden = !needsSignIn;
+  // The 440x320 splash has no room for the ordinary spacing plus a form; compact
+  // the gaps only while the form is shown.
+  root.dataset.auth = needsSignIn ? 'yes' : 'no';
   const parts = [status.distro, `port ${status.port}`];
   if (status.attempt > 0) parts.push(`attempt ${status.attempt}/${status.maxAttempts}`);
   meta.textContent = parts.join(' · ');

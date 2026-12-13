@@ -381,7 +381,7 @@ describe('external backend attach', () => {
     expect(supervisor.state).toBe('ERROR');
     expect(lastStatus(harness.statuses).externalBackend).toBe(false);
     expect(lastStatus(harness.statuses).detail ?? '').not.toContain('already in use');
-    expect(lastStatus(harness.statuses).detail).toContain('Paste the URL');
+    expect(lastStatus(harness.statuses).detail).toContain('Sign in again');
     expect(lastStatus(harness.statuses).authRequired).toBe(true);
     expect(harness.wsl.starts).toHaveLength(0);
     expect(harness.wsl.signals).toHaveLength(0);

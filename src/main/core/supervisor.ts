@@ -461,7 +461,7 @@ export class Supervisor {
     return new ShellError(
       'session-expired',
       'The running DeepSeek Harness no longer accepts this app profile\'s session.',
-      `The backend is the one this profile attaches to, but its session expired or was replaced there. Paste the URL that dsh web printed (the line starting "dsh web: http://127.0.0.1:${this.port()}/?token=...") to sign in again, or stop that backend and let this app start its own.`,
+      'The backend is still running; its session for this profile expired. Sign in again with the URL below, or stop it and let this app start its own.',
     );
   }
 

@@ -31,8 +31,17 @@
           Paste the URL the running backend printed (it starts with
           <code>dsh web: http://127.0.0.1:</code>)
         </label>
-        <input id="token-url" type="url" autocomplete="off" spellcheck="false" required />
-        <button type="submit" class="primary" id="authorize-submit">Sign in</button>
+        <div class="authorize-row">
+          <input
+            id="token-url"
+            type="text"
+            inputmode="url"
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <button type="submit" class="primary" id="authorize-submit">Sign in</button>
+        </div>
         <p class="authorize-error" id="authorize-error" role="alert" hidden></p>
       </form>
 

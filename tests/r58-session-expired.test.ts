@@ -137,6 +137,11 @@ describe('issue #58: the sign-in affordance is wired end to end', () => {
     const html = read('src/splash/index.html');
     expect(html).toContain('id="authorize"');
     expect(html).toContain('id="token-url"');
+    // The owner pastes the whole `dsh web:` line, which `type="url"` refuses to
+    // submit; the field is plain text and the main process validates it.
+    expect(html).toContain('type="text"');
+    expect(html).toContain('inputmode="url"');
+    expect(html).not.toContain('type="url"');
     const js = read('src/splash/splash.js');
     expect(js).toContain('status.authRequired');
     expect(js).toContain('authorizeExternal');
