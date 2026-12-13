@@ -148,6 +148,12 @@ instructions, split the usual way:
   guard, manager-specific install line, stop/install/start order for a discovered
   unit, and a refusal (no command) when the manager, installed version or target is
   unknown;
+- `src/main/backend/urls.ts` — `parseStartupLine()` for the backend's own stdout and
+  `parseTokenUrl()` for a URL the owner pastes (bare or as the whole `dsh web:` line),
+  both restricted to the fixed loopback origin with exactly one well-formed token;
+  `authorizeExternal()` in the supervisor exchanges that URL once through the isolated
+  session and then re-attaches, so an expired cookie is repaired without touching the
+  owner's unit (issue #58);
 - `src/main/wsl/inspect.ts` — the read-only inspection script (`INSPECT_SCRIPT`) and
   its argv construction; it reports paths, versions, manager, prefix, writability and
   foreign processes, and never writes;

@@ -86,6 +86,30 @@ const updateProbe = {
   state: 'pending',
 };
 
+/**
+ * What the splash shows while an attached backend rejects this profile's session
+ * (issue #58). The form must accept the whole `dsh web:` line, not only a bare URL.
+ */
+const splashAuthStatus = {
+  state: 'ERROR',
+  message: 'The running DeepSeek Harness no longer accepts this app profile\'s session.',
+  detail: 'The backend is still running; its session for this profile expired. Sign in again with the URL below, or stop it and let this app start its own.',
+  ownedServer: false,
+  externalBackend: false,
+  canRetry: true,
+  authRequired: true,
+  port: 3080,
+  distro: 'Ubuntu',
+  attempt: 0,
+  maxAttempts: 4,
+  logPath: '/tmp/app.log',
+  dshVersion: '0.2.2-rc.3',
+  dshPath: '/home/tester/.local/bin/dsh',
+  updatedAt: '2026-12-13T11:00:50.000Z',
+};
+/** URLs the splash handed to `shell:authorize-external`. */
+const authorizations = [];
+
 /** Patches received through `settings:save`, asserted below. */
 const saves = [];
 let releaseOpened = 0;
@@ -117,6 +141,14 @@ function registerIpc() {
   });
   ipcMain.handle('settings:open-window', () => undefined);
   ipcMain.handle('settings:distros', () => ['Ubuntu', 'Ubuntu-24.04', 'Debian']);
+  ipcMain.handle('shell:status:get', () => splashAuthStatus);
+  ipcMain.handle('shell:retry', () => undefined);
+  ipcMain.handle('shell:open-logs', () => undefined);
+  ipcMain.handle('shell:quit', () => undefined);
+  ipcMain.handle('shell:authorize-external', (_event, tokenUrl) => {
+    authorizations.push(tokenUrl);
+    return undefined;
+  });
   ipcMain.handle('settings:load', () => ({
     config,
     distros: ['Ubuntu', 'Ubuntu-24.04', 'Debian'],
@@ -331,6 +363,53 @@ async function checkUpdateWindows() {
   return { confirm, probe: updateProbe };
 }
 
+/**
+ * The splash sign-in form (issue #58). Runs in the real 440x320 window so a
+ * layout that clips the field is caught here and not on the owner's screen.
+ */
+async function checkSplashAuthorize() {
+  const splash = await windowFor(440, 320, 'splash.js', join(dist, 'splash', 'index.html'));
+  await waitForText(splash, '#stage', 'no longer accepts');
+
+  const visible = await evaluate(splash, "!document.getElementById('authorize').hidden");
+  check('the sign-in form appears for an expired session', visible === true, String(visible));
+
+  const inputType = await evaluate(splash, "document.getElementById('token-url').type");
+  check('the field accepts the whole dsh web line', inputType === 'text', inputType);
+
+  // The owner pastes exactly what the backend printed, prefix included. With a
+  // `type="url"` field the browser refuses to submit this before our handler runs.
+  const fullLine = 'dsh web: http://127.0.0.1:3080/?token=abcdef0123456789abcdef';
+  await evaluate(
+    splash,
+    `(() => {
+       const field = document.getElementById('token-url');
+       field.value = ${JSON.stringify(fullLine)};
+       field.dispatchEvent(new Event('input', { bubbles: true }));
+       document.getElementById('authorize').requestSubmit();
+       return null;
+     })()`,
+  );
+  await settle(200);
+  check(
+    'submitting the pasted line reaches the main process',
+    authorizations.length === 1 && authorizations[0] === fullLine,
+    JSON.stringify(authorizations),
+  );
+
+  const clipped = await evaluate(
+    splash,
+    '(() => { const m = document.querySelector("main"); return m.scrollHeight - m.clientHeight; })()',
+  );
+  check('the sign-in form fits the splash window', clipped <= 1, `overflow=${clipped}`);
+
+  // A collision or a missing runtime is not a sign-in problem.
+  splash.webContents.send('shell:status', { ...splashAuthStatus, state: 'ERROR', authRequired: false, detail: 'Port 3080 is already in use.' });
+  await settle(150);
+  const hidden = await evaluate(splash, "document.getElementById('authorize').hidden");
+  check('the form stays hidden for a collision', hidden === true, String(hidden));
+}
+
 async function writeScreenshots(bar) {
   mkdirSync(outDir, { recursive: true });
 
@@ -382,6 +461,7 @@ async function main() {
   const bar = await checkFooter();
   await checkPopover();
   await checkUpdateWindows();
+  await checkSplashAuthorize();
   if (writeImages) await writeScreenshots(bar);
   const failed = results.filter((result) => !result.ok);
   if (failed.length > 0) {

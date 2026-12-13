@@ -366,7 +366,10 @@ describe('external backend attach', () => {
     expect(lastStatus(harness.statuses).detail).toContain('runs outside this app');
   });
 
-  it('falls back to the collision error when the stored session is rejected', async () => {
+  it('names the expired session instead of a collision when the listener is ours', async () => {
+    // Issue #58: a verified DSH launch that rejects this profile's cookie is a
+    // sign-in problem. Calling it a port collision sends the owner to look for a
+    // process that does not exist and hides the only recovery that works.
     const harness = createHarness({
       portState: 'occupied',
       web: { health: () => 401 },
@@ -374,12 +377,12 @@ describe('external backend attach', () => {
     });
     const supervisor = new Supervisor(harness.deps);
 
-    await expect(supervisor.start()).rejects.toThrow(/already in use/);
+    await expect(supervisor.start()).rejects.toMatchObject({ code: 'session-expired' });
     expect(supervisor.state).toBe('ERROR');
     expect(lastStatus(harness.statuses).externalBackend).toBe(false);
-    // The hint names the real situation: a verified DSH this profile has no
-    // session for, not an arbitrary unknown service.
-    expect(lastStatus(harness.statuses).detail).toContain('has never authenticated');
+    expect(lastStatus(harness.statuses).detail ?? '').not.toContain('already in use');
+    expect(lastStatus(harness.statuses).detail).toContain('Sign in again');
+    expect(lastStatus(harness.statuses).authRequired).toBe(true);
     expect(harness.wsl.starts).toHaveLength(0);
     expect(harness.wsl.signals).toHaveLength(0);
   });
@@ -413,7 +416,12 @@ describe('external backend attach', () => {
     await supervisor.healthTick();
 
     expect(supervisor.state).toBe('ERROR');
-    expect(lastStatus(harness.statuses).detail).toContain('outside this app');
+    // The backend is still the owner's; its session is what died. The message
+    // says so and offers the token URL instead of a restart (issue #58).
+    const detail = lastStatus(harness.statuses).detail ?? '';
+    expect(detail).not.toContain('already in use');
+    expect(detail).toContain('session');
+    expect(lastStatus(harness.statuses).authRequired).toBe(true);
     expect(harness.wsl.starts).toHaveLength(0);
     expect(harness.wsl.signals).toHaveLength(0);
   });

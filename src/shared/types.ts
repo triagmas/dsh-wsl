@@ -70,6 +70,12 @@ export interface ShellStatus {
    */
   externalBackend: boolean;
   canRetry: boolean;
+  /**
+   * True when the failure is "the running backend no longer accepts this
+   * profile's session" (issue #58): the shell then offers to sign in again with
+   * the URL `dsh web` printed instead of suggesting a restart or another port.
+   */
+  authRequired: boolean;
   port: number;
   distro: string;
   /** Restart attempt counter of the current recovery episode. */

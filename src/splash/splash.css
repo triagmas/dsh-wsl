@@ -175,8 +175,86 @@ button {
 
 /* Class rules override the UA [hidden] rule, so hide explicitly. */
 .actions[hidden],
-.detail[hidden] {
+.detail[hidden],
+.authorize[hidden],
+.authorize-error[hidden] {
   display: none;
+}
+
+/* Sign-in to a backend this app attached to (issue #58). */
+.shell[data-auth="yes"] .authorize,
+.shell[data-auth="yes"] .actions {
+  margin-top: 8px;
+}
+
+.shell[data-auth="yes"] .detail {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.shell[data-auth="yes"] .authorize-label {
+  line-height: 1.35;
+}
+
+.authorize {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  width: 100%;
+  max-width: 360px;
+}
+
+.authorize-label {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  text-align: left;
+}
+
+.authorize-label code {
+  font-size: 11px;
+  color: var(--text);
+}
+
+.authorize-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.authorize-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.authorize-row button {
+  flex: 0 0 auto;
+}
+
+.authorize input {
+  font-family: inherit;
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--text-dim) 35%, transparent);
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
+  color: var(--text);
+}
+
+.authorize input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.authorize-error {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--danger);
+  text-align: left;
+  white-space: pre-wrap;
 }
 
 button {

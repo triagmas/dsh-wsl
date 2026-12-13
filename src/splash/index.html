@@ -26,6 +26,25 @@
       <p class="stage" id="stage" role="status" aria-live="polite">Checking environment</p>
       <p class="detail" id="detail" hidden></p>
 
+      <form class="authorize" id="authorize" hidden>
+        <label class="authorize-label" for="token-url">
+          Paste the URL the running backend printed (it starts with
+          <code>dsh web: http://127.0.0.1:</code>)
+        </label>
+        <div class="authorize-row">
+          <input
+            id="token-url"
+            type="text"
+            inputmode="url"
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <button type="submit" class="primary" id="authorize-submit">Sign in</button>
+        </div>
+        <p class="authorize-error" id="authorize-error" role="alert" hidden></p>
+      </form>
+
       <div class="actions" id="actions" hidden>
         <button type="button" class="primary" id="retry">Retry</button>
         <button type="button" class="secondary" id="logs">Open log folder</button>
