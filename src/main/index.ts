@@ -590,6 +590,11 @@ async function bootstrap(): Promise<void> {
     await supervisor.retry().catch(() => undefined);
   });
 
+  guard('shell:authorize-external', async (_event, tokenUrl: unknown) => {
+    if (typeof tokenUrl !== 'string' || tokenUrl.length > 2048) throw new Error('invalid-token-url');
+    await supervisor.authorizeExternal(tokenUrl);
+  });
+
   guard('shell:open-logs', async () => {
     await shell.openPath(join(userData, 'logs'));
   });

@@ -12,6 +12,13 @@ const api = {
   retry(): Promise<void> {
     return ipcRenderer.invoke('shell:retry') as Promise<void>;
   },
+  /**
+   * Sign in to the backend this app attached to with the URL `dsh web` printed.
+   * The token is exchanged in the main process and never stored in the renderer.
+   */
+  authorizeExternal(tokenUrl: string): Promise<void> {
+    return ipcRenderer.invoke('shell:authorize-external', tokenUrl) as Promise<void>;
+  },
   openLogs(): Promise<void> {
     return ipcRenderer.invoke('shell:open-logs') as Promise<void>;
   },

@@ -7,7 +7,7 @@
 import type { AppConfig, LifecycleState, ShellStatus } from '../../shared/types.js';
 import type { ManagedBackend } from '../wsl/managed.js';
 import { LOOPBACK_HOST } from '../../shared/types.js';
-import { parseStartupLine, buildOrigin } from '../backend/urls.js';
+import { parseStartupLine, parseTokenUrl, buildOrigin } from '../backend/urls.js';
 import type { ProcessProbe } from '../wsl/output.js';
 import type { Logger } from './logger.js';
 import type { ExternalBackendStore } from './external.js';
@@ -189,6 +189,7 @@ export type ShellErrorCode =
   | 'port-collision'
   | 'start-timeout'
   | 'auth-failed'
+  | 'session-expired'
   | 'health-failed'
   | 'backend-lost'
   | 'retry-exhausted'
@@ -275,6 +276,8 @@ export class Supervisor {
   /** A hand-back to the launcher that just came up is in flight. */
   private handBackRunning = false;
   private failures = 0;
+  /** Set while the terminal error is an expired external session (issue #58). */
+  private authRequired = false;
   private attempt = 0;
   private recoveryRunning = false;
   /** A recovery loop is queued or running; duplicates are dropped (issue #24). */
@@ -372,6 +375,7 @@ export class Supervisor {
       ownedServer: this.owned,
       externalBackend: this.attached,
       canRetry: state === 'ERROR',
+      authRequired: state === 'ERROR' && this.authRequired,
       port: this.port(),
       distro: config.distro,
       attempt: this.attempt,
@@ -442,6 +446,55 @@ export class Supervisor {
       this.attempt = 0;
       this.setState('RECOVERING', 'Restarting DeepSeek Harness');
       await this.stopOwnedServer();
+      await this.bringUp();
+    });
+  }
+
+  /**
+   * The running backend is the owner's own launch, but this profile's session is
+   * no longer accepted (issue #58). 401 means "authenticate again", not "the port
+   * belongs to somebody else": nothing is stopped or started, and the terminal
+   * state stays retryable with a hint that names the recovery.
+   */
+  private sessionExpiredError(): ShellError {
+    this.authRequired = true;
+    return new ShellError(
+      'session-expired',
+      'The running DeepSeek Harness no longer accepts this app profile\'s session.',
+      `The backend is the one this profile attaches to, but its session expired or was replaced there. Paste the URL that dsh web printed (the line starting "dsh web: http://127.0.0.1:${this.port()}/?token=...") to sign in again, or stop that backend and let this app start its own.`,
+    );
+  }
+
+  /**
+   * Sign in to the external backend again with the tokenized URL it printed.
+   *
+   * The token is exchanged through the isolated session (one request, cookie +
+   * redirect), so it never reaches a renderer, the history or the address bar.
+   * Only the fixed loopback origin is accepted, then the normal attach runs.
+   * The owner's process is never signalled: this only adds a cookie.
+   */
+  authorizeExternal(tokenUrl: string): Promise<void> {
+    return this.serial(async () => {
+      if (this.quitting) return;
+      const parsed = parseTokenUrl(tokenUrl, { port: this.port() });
+      if (!parsed.ok) {
+        throw new ShellError(
+          'auth-failed',
+          'That is not the URL dsh web printed for this port.',
+          `Use the line starting "dsh web: http://127.0.0.1:${this.port()}/?token=...". The token is redacted from every log and never shown again here.`,
+        );
+      }
+      const status = await this.deps.web.bootstrapToken(parsed.tokenUrl);
+      if (status !== 200 && status !== 303) {
+        throw new ShellError(
+          'auth-failed',
+          `The backend did not accept that token (status ${status}).`,
+          'Copy the URL from the latest "dsh web:" line of the running backend and try again.',
+        );
+      }
+      this.deps.log.info('external backend re-authorized with a pasted startup URL');
+      this.attempt = 0;
+      if (this.lifecycle.state === 'ERROR') this.setState('CHECKING', null);
       await this.bringUp();
     });
   }
@@ -671,7 +724,7 @@ export class Supervisor {
         return;
       } catch (error) {
         this.deps.log.error(`recovery attempt ${attempt} failed: ${describe(error)}`);
-        if (error instanceof ShellError && error.code === 'port-collision') {
+        if (error instanceof ShellError && (error.code === 'port-collision' || error.code === 'session-expired')) {
           this.fail(error);
           return;
         }
@@ -791,6 +844,7 @@ export class Supervisor {
               'A DSH backend started outside this app holds the port, and this app profile has never authenticated against it, so it cannot be trusted yet. Stop it and let the app start its own backend, or choose another port in Settings.',
             );
           }
+          if (outcome === 'session-expired') throw this.sessionExpiredError();
           // The listener exited while it was being waited for: the port is free
           // again, so serve the WebUI with an app-owned backend instead of
           // reporting a collision with a service that is gone.
@@ -849,6 +903,7 @@ export class Supervisor {
               'The backend this profile used to attach to is no longer answering, and something else holds the port now. Close it or choose another port in Settings. The app never connects to unknown listeners.',
             );
           }
+          if (outcome === 'session-expired') throw this.sessionExpiredError();
           // A wait that was canceled by quitting did not learn anything about
           // the launcher, so it must not count as a miss.
           if (this.quitting) return;
@@ -1127,6 +1182,7 @@ export class Supervisor {
   }
 
   private async finishReady(): Promise<void> {
+    this.authRequired = false;
     const origin = buildOrigin(this.port());
     const attempts = this.deps.healthAttempts ?? 20;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -1391,11 +1447,14 @@ export class Supervisor {
    * port in the wait window, `rejected` means a listener answered but failed
    * the ownership or session checks.
    */
-  private async awaitExternal(nodePath: string | null): Promise<'attached' | 'absent' | 'rejected'> {
+  private async awaitExternal(
+    nodePath: string | null,
+  ): Promise<'attached' | 'absent' | 'rejected' | 'session-expired'> {
     const waitMs = this.attachWaitMs();
     const pollMs = this.attachPollMs();
     const maxAttempts = Math.max(1, Math.ceil(waitMs / pollMs));
     const deadline = this.deps.now() + waitMs;
+    let sessionRejected = false;
     this.deps.log.info(`waiting up to ${waitMs} ms for the backend started outside this app`);
     for (let attempt = 0; ; attempt += 1) {
       if (this.quitting) return 'absent';
@@ -1410,10 +1469,22 @@ export class Supervisor {
           this.deps.log.warn(`the listener on port ${this.port()} is not this profile's backend`);
           return 'rejected';
         }
+        if (attach === 'no-session') {
+          // The listener is our own verified launch, so this is not a collision.
+          // Keep polling: a backend that is still starting answers the port
+          // before it accepts a session, and the cookie may be in place already.
+          sessionRejected = true;
+        }
       }
       const remaining = deadline - this.deps.now();
       if (remaining <= 0 || attempt >= maxAttempts) {
         if (state === 'occupied') {
+          if (sessionRejected) {
+            // Our own verified launch is up, only this profile's session is not
+            // accepted (issue #58). That is a sign-in problem, not a collision.
+            this.deps.log.warn(`the running backend rejected this profile's session (port ${this.port()})`);
+            return 'session-expired';
+          }
           this.deps.log.warn(`the backend on port ${this.port()} never accepted this profile's session`);
           return 'rejected';
         }
@@ -1447,6 +1518,11 @@ export class Supervisor {
       this.setState('CONNECTING', 'Connecting to the running DeepSeek Harness');
       if (!(await this.tryExistingSession())) {
         this.deps.log.debug('no attach: the stored session cookie was rejected by the running backend');
+        // The launcher is here and reachable, only this profile's session is
+        // stale. Remember the expectation so the next start keeps the port for
+        // that launcher instead of racing it with an app-owned backend.
+        this.externalExpected = true;
+        this.recordExternalExpectation();
         return 'no-session';
       }
       this.attached = true;

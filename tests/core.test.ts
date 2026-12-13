@@ -20,6 +20,7 @@ function status(patch: Partial<ShellStatus> = {}): ShellStatus {
     ownedServer: true,
     externalBackend: false,
     canRetry: false,
+    authRequired: false,
     port: 3080,
     distro: 'Ubuntu',
     attempt: 0,

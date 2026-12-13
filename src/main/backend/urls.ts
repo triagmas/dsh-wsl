@@ -92,6 +92,20 @@ export function parseStartupLine(
   };
 }
 
+/**
+ * Parse a URL the owner pasted, either bare or as the whole `dsh web:` line.
+ *
+ * The same validation as the startup line applies: only the fixed loopback
+ * origin with exactly one well-formed token is accepted, so a pasted link can
+ * never point the app at another host, port or path (issue #58).
+ */
+export function parseTokenUrl(text: string, expectation: StartupUrlExpectation): StartupUrlResult {
+  const trimmed = text.trim();
+  if (trimmed.startsWith(STARTUP_LINE_PREFIX)) return parseStartupLine(trimmed, expectation);
+  if (!trimmed.includes('://')) return { ok: false, error: 'not-a-startup-line' };
+  return parseStartupLine(`${STARTUP_LINE_PREFIX}${trimmed}`, expectation);
+}
+
 /** True when `candidate` is exactly the allowed origin root or below it. */
 export function isAllowedNavigation(candidate: string, origin: string): boolean {
   let url: URL;
