@@ -390,6 +390,7 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
       distro: string;
       scope: 'system' | 'user';
       unit: string;
+      invocationId: string;
     }): Promise<string | null> {
       const result = await run(buildReadStartupLineArgs(request), MANAGED_TIMEOUT_MS);
       const line = parseStartupLineReport(`${result.stdout}\n${result.stderr}`);

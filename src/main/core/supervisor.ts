@@ -146,6 +146,7 @@ export interface WslGateway {
     distro: string;
     scope: 'system' | 'user';
     unit: string;
+    invocationId: string;
   }): Promise<string | null>;
   signal(distro: string, pid: number, signal: 'TERM' | 'KILL'): Promise<void>;
 }
@@ -492,11 +493,14 @@ export class Supervisor {
   private async reauthorizeFromManagedUnit(pid: number): Promise<boolean> {
     try {
       const managed = await this.deps.wsl.probeManagedBackend({ distro: this.distro(), pid });
-      if (managed.scope === 'none' || managed.unit === null) return false;
+      // The invocation id pins the lookup to this very launch: the unit journal
+      // can also hold earlier runs whose launch line is long dead.
+      if (managed.scope === 'none' || managed.unit === null || managed.invocationId === undefined) return false;
       const line = await this.deps.wsl.readManagedStartupLine({
         distro: this.distro(),
         scope: managed.scope,
         unit: managed.unit,
+        invocationId: managed.invocationId,
       });
       if (line === null) return false;
       const parsed = parseTokenUrl(line, { port: this.port() });
