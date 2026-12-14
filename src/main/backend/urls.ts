@@ -101,9 +101,13 @@ export function parseStartupLine(
  */
 export function parseTokenUrl(text: string, expectation: StartupUrlExpectation): StartupUrlResult {
   const trimmed = text.trim();
-  if (trimmed.startsWith(STARTUP_LINE_PREFIX)) return parseStartupLine(trimmed, expectation);
-  if (!trimmed.includes('://')) return { ok: false, error: 'not-a-startup-line' };
-  return parseStartupLine(`${STARTUP_LINE_PREFIX}${trimmed}`, expectation);
+  // The owner often copies the whole journal line ("Dec 15 07:24:12 host
+  // dsh[664]: dsh web: http://..."). Only the part from `dsh web: ` on is ours to
+  // parse; everything before it is ignored, and the URL itself is still checked.
+  const marker = trimmed.lastIndexOf(STARTUP_LINE_PREFIX);
+  const candidate = marker >= 0 ? trimmed.slice(marker) : `${STARTUP_LINE_PREFIX}${trimmed}`;
+  if (!candidate.slice(STARTUP_LINE_PREFIX.length).includes('://')) return { ok: false, error: 'not-a-startup-line' };
+  return parseStartupLine(candidate, expectation);
 }
 
 /** True when `candidate` is exactly the allowed origin root or below it. */

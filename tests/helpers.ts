@@ -149,11 +149,23 @@ export class FakeWsl implements WslGateway {
 
   /** What the app believes owns a backend pid; tests override it per case. */
   managed: ManagedBackend = { scope: 'none', unit: null, user: 'triag' };
+  /** Last `dsh web:` line the fake journal answers with (null = unreadable). */
+  startupLine: string | null = null;
+  startupLineRequests: { distro: string; scope: 'system' | 'user'; unit: string }[] = [];
   readonly probedManagedPids: number[] = [];
 
   async probeManagedBackend(request: { distro: string; pid: number }): Promise<ManagedBackend> {
     this.probedManagedPids.push(request.pid);
     return this.managed;
+  }
+
+  async readManagedStartupLine(request: {
+    distro: string;
+    scope: 'system' | 'user';
+    unit: string;
+  }): Promise<string | null> {
+    this.startupLineRequests.push(request);
+    return this.startupLine;
   }
 
   async dshVersion(distro: string, dshPath: string, nodePath: string | null = null): Promise<string | null> {

@@ -99,3 +99,61 @@ export function parseManagedReport(text: string): ManagedBackend {
   }
   return fallback;
 }
+
+/** Marker echoed by the startup-line probe; the line itself is parsed strictly. */
+export const STARTUP_LINE_MARKER = '__dsh_wsl_startup_line__';
+
+/**
+ * Read-only: the latest `dsh web:` startup line in the journal of the unit that
+ * started the attached backend, as the invoking user.
+ *
+ * `journalctl` neither writes nor signals and needs no sudo; if the unit is not
+ * readable by this user the script exits 0 with an empty line, and the caller
+ * falls back to asking the owner for the URL (issue #58).
+ */
+export const READ_STARTUP_LINE_SCRIPT = [
+  'set -u',
+  'scope="$0"',
+  'unit="$1"',
+  'case "$unit" in ""|*[!A-Za-z0-9_.@:-]*) exit 64 ;; esac',
+  'case "$scope" in',
+  '  system) args="-u $unit" ;;',
+  '  user) args="--user -u $unit" ;;',
+  '  *) exit 64 ;;',
+  'esac',
+  'line=$(journalctl $args --no-pager -n 4000 -o cat 2>/dev/null | grep -E "^dsh web: http://127\\.0\\.0\\.1:[0-9]+/\\?token=[A-Za-z0-9._~-]{16,512}$" | tail -n 1 || true)',
+  `printf "%s line=%s\\n" "${STARTUP_LINE_MARKER}" "$line"`,
+  'exit 0',
+].join('\n');
+
+export function buildReadStartupLineArgs(request: {
+  distro: string;
+  scope: 'system' | 'user';
+  unit: string;
+}): string[] {
+  if (request.scope !== 'system' && request.scope !== 'user') throw new ArgumentError('invalid-scope');
+  if (!isValidUnitName(request.unit)) throw new ArgumentError('invalid-unit');
+  return [
+    '-d',
+    assertDistroName(request.distro),
+    '--exec',
+    '/bin/sh',
+    '-c',
+    READ_STARTUP_LINE_SCRIPT,
+    request.scope,
+    request.unit,
+  ];
+}
+
+/** Extract the `dsh web:` line from the probe reply, or `null` when none was found. */
+export function parseStartupLineReport(text: string): string | null {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith(STARTUP_LINE_MARKER)) continue;
+    const rest = line.slice(STARTUP_LINE_MARKER.length).trim();
+    if (!rest.startsWith('line=')) return null;
+    const value = rest.slice('line='.length).trim();
+    return value === '' ? null : value;
+  }
+  return null;
+}
