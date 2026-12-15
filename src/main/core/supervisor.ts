@@ -137,6 +137,17 @@ export interface WslGateway {
    * the app never stops or starts that unit itself.
    */
   probeManagedBackend(request: { distro: string; pid: number }): Promise<ManagedBackend>;
+  /**
+   * Read-only: the last `dsh web:` startup line in the journal of the unit that
+   * started the attached backend. Used only to mint a session cookie again when
+   * this profile's cookie expired (issue #58); never logged, never shown.
+   */
+  readManagedStartupLine(request: {
+    distro: string;
+    scope: 'system' | 'user';
+    unit: string;
+    invocationId: string;
+  }): Promise<string | null>;
   signal(distro: string, pid: number, signal: 'TERM' | 'KILL'): Promise<void>;
 }
 
@@ -278,6 +289,12 @@ export class Supervisor {
   private failures = 0;
   /** Set while the terminal error is an expired external session (issue #58). */
   private authRequired = false;
+  /**
+   * One automatic re-authorization (launch URL from the unit's journal) per
+   * attach wait window, so a backend that is still starting is not polled with
+   * `journalctl` on every tick.
+   */
+  private reauthTried = false;
   private attempt = 0;
   private recoveryRunning = false;
   /** A recovery loop is queued or running; duplicates are dropped (issue #24). */
@@ -466,6 +483,39 @@ export class Supervisor {
   }
 
   /**
+   * Sign in to a unit-started backend using the launch line in its journal.
+   *
+   * Read-only: the unit comes from the kernel cgroup of the already-verified
+   * listener, the line comes from `journalctl` as this user, and only the
+   * standard URL exchange writes anything (a cookie in the app's own session).
+   * Returns false for every obstacle so the caller keeps its paste fallback.
+   */
+  private async reauthorizeFromManagedUnit(pid: number): Promise<boolean> {
+    try {
+      const managed = await this.deps.wsl.probeManagedBackend({ distro: this.distro(), pid });
+      // The invocation id pins the lookup to this very launch: the unit journal
+      // can also hold earlier runs whose launch line is long dead.
+      if (managed.scope === 'none' || managed.unit === null || managed.invocationId === undefined) return false;
+      const line = await this.deps.wsl.readManagedStartupLine({
+        distro: this.distro(),
+        scope: managed.scope,
+        unit: managed.unit,
+        invocationId: managed.invocationId,
+      });
+      if (line === null) return false;
+      const parsed = parseTokenUrl(line, { port: this.port() });
+      if (!parsed.ok) return false;
+      const status = await this.deps.web.bootstrapToken(parsed.tokenUrl);
+      if (status !== 200 && status !== 303) return false;
+      this.deps.log.info(`re-authorized against ${managed.unit} with the launch URL from its journal`);
+      return true;
+    } catch (error) {
+      this.deps.log.debug(`automatic re-authorization failed: ${describe(error)}`);
+      return false;
+    }
+  }
+
+  /**
    * Sign in to the external backend again with the tokenized URL it printed.
    *
    * The token is exchanged through the isolated session (one request, cookie +
@@ -478,6 +528,7 @@ export class Supervisor {
       if (this.quitting) return;
       const parsed = parseTokenUrl(tokenUrl, { port: this.port() });
       if (!parsed.ok) {
+        this.deps.log.warn(`manual re-authorization URL was refused (${parsed.error})`);
         throw new ShellError(
           'auth-failed',
           'That is not the URL dsh web printed for this port.',
@@ -486,6 +537,7 @@ export class Supervisor {
       }
       const status = await this.deps.web.bootstrapToken(parsed.tokenUrl);
       if (status !== 200 && status !== 303) {
+        this.deps.log.warn(`manual re-authorization was not accepted (status ${status})`);
         throw new ShellError(
           'auth-failed',
           `The backend did not accept that token (status ${status}).`,
@@ -1394,6 +1446,7 @@ export class Supervisor {
   private async discoverExternal(nodePath: string | null): Promise<boolean> {
     const graceMs = this.deps.discoveryGraceMs ?? 0;
     if (graceMs <= 0) return false;
+    this.reauthTried = false;
     const pollMs = Math.max(1, this.deps.discoveryPollMs ?? 500);
     // The attempt cap keeps the loop bounded even when the clock does not move
     // (test doubles with an instant sleep), the deadline keeps it inside the
@@ -1455,6 +1508,7 @@ export class Supervisor {
     const maxAttempts = Math.max(1, Math.ceil(waitMs / pollMs));
     const deadline = this.deps.now() + waitMs;
     let sessionRejected = false;
+    this.reauthTried = false;
     this.deps.log.info(`waiting up to ${waitMs} ms for the backend started outside this app`);
     for (let attempt = 0; ; attempt += 1) {
       if (this.quitting) return 'absent';
@@ -1516,7 +1570,17 @@ export class Supervisor {
         return 'not-ours';
       }
       this.setState('CONNECTING', 'Connecting to the running DeepSeek Harness');
-      if (!(await this.tryExistingSession())) {
+      let sessionAccepted = await this.tryExistingSession();
+      if (!sessionAccepted && !this.reauthTried) {
+        this.reauthTried = true;
+        // A unit-started backend prints a fresh launch token into its journal.
+        // Reading it (read-only) and exchanging it mints the cookie again
+        // without the owner copying anything and without touching the unit.
+        if (await this.reauthorizeFromManagedUnit(pid)) {
+          sessionAccepted = await this.tryExistingSession();
+        }
+      }
+      if (!sessionAccepted) {
         this.deps.log.debug('no attach: the stored session cookie was rejected by the running backend');
         // The launcher is here and reachable, only this profile's session is
         // stale. Remember the expectation so the next start keeps the port for

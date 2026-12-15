@@ -158,7 +158,11 @@ instructions, split the usual way:
   its argv construction; it reports paths, versions, manager, prefix, writability and
   foreign processes, and never writes;
 - `src/main/wsl/managed.ts` — read-only cgroup lookup for the systemd unit behind an
-  attached backend; discovery only, no `systemctl` and no `sudo`;
+  attached backend, and a read-only journal read of that unit invocation's latest
+  `dsh web:` launch line, matched by the systemd invocation id read from the same process
+  (`READ_STARTUP_LINE_SCRIPT`, no `systemctl`, no `sudo`; an older launch in the same unit
+  is never accepted; used only to mint a session cookie again when the stored one
+  expired, issue #58);
 - `src/main/index.ts` — builds the plan from a fresh inspection and the supervisor's
   ownership state (`owned`, `attached`, `none`) and exposes `update:probe`,
   `update:recheck`, `update:run`, `update:close`; `update:run` compares the list the

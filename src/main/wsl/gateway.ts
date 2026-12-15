@@ -38,7 +38,13 @@ import {
   buildStartServerArgs,
 } from './args.js';
 import { buildInspectArgs } from './inspect.js';
-import { buildProbeManagedArgs, parseManagedReport, type ManagedBackend } from './managed.js';
+import {
+  buildProbeManagedArgs,
+  buildReadStartupLineArgs,
+  parseManagedReport,
+  parseStartupLineReport,
+  type ManagedBackend,
+} from './managed.js';
 
 export interface CommandResult {
   code: number | null;
@@ -378,6 +384,28 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         options.log.info(`the attached backend belongs to ${managed.unit} (${managed.scope} scope)`);
       }
       return managed;
+    },
+
+    async readManagedStartupLine(request: {
+      distro: string;
+      scope: 'system' | 'user';
+      unit: string;
+      invocationId: string;
+    }): Promise<string | null> {
+      const result = await run(buildReadStartupLineArgs(request), MANAGED_TIMEOUT_MS);
+      const line = parseStartupLineReport(`${result.stdout}\n${result.stderr}`);
+      if (result.code !== 0) {
+        options.log.warn(`the launch line of ${request.unit} could not be read (code=${result.code ?? 'null'})`);
+        return null;
+      }
+      // The line itself carries the launch token: never log it, only whether it
+      // was found.
+      if (line === null) {
+        options.log.info(`no launch line was found in the journal of ${request.unit}`);
+        return null;
+      }
+      options.log.info(`read the launch line of ${request.unit} from its journal`);
+      return line;
     },
 
     async inspectSharedDsh(request: InspectSharedRequest) {

@@ -57,6 +57,20 @@ describe('managed backend probe', () => {
         marker('path=/user.slice/user-1000.slice/user@1000.service/app.slice/dsh-web.service unit=dsh-web.service user=triag'),
       ),
     ).toEqual({ scope: 'user', unit: 'dsh-web.service', user: 'triag' });
+    expect(
+      parseManagedReport(
+        marker('path=/system.slice/dsh-web.service unit=dsh-web.service user=triag inv=0123456789abcdef0123456789abcdef'),
+      ),
+    ).toEqual({
+      scope: 'system',
+      unit: 'dsh-web.service',
+      user: 'triag',
+      invocationId: '0123456789abcdef0123456789abcdef',
+    });
+    // A malformed invocation id is ignored rather than trusted.
+    expect(
+      parseManagedReport(marker('path=/system.slice/dsh-web.service unit=dsh-web.service user=triag inv=not-hex')),
+    ).toEqual({ scope: 'system', unit: 'dsh-web.service', user: 'triag' });
     expect(parseManagedReport(marker('path=/init.scope unit=- user=triag'))).toEqual({
       scope: 'none',
       unit: null,
