@@ -1,9 +1,11 @@
 /**
  * BrowserWindow factory and WebUI hardening.
  *
- * The backend window has no preload, no Node integration, no address bar and an
- * exact-origin navigation allowlist. The splash and settings windows are
- * app-owned local pages with tiny, explicit preload bridges.
+ * The backend window has no Node integration, no address bar and an
+ * exact-origin navigation allowlist. Its only preload is the one-way turn
+ * observer, which exposes nothing to the page. The splash and
+ * settings windows are app-owned local pages with tiny, explicit preload
+ * bridges.
  */
 import { BrowserWindow, WebContentsView, screen, session, shell, type Session } from 'electron';
 import { join } from 'node:path';
@@ -17,6 +19,8 @@ import {
   decideWindowOpen,
 } from '../core/navigation.js';
 import type { WindowEventContext, WindowEventName, WindowSurface } from '../core/diagnostics.js';
+import { TurnWatcher } from '../core/turn-notify.js';
+import { parseTurnSnapshot, TURN_STATE_CHANNEL } from '../../shared/turn.js';
 
 export const PARTITION = 'persist:wsl-web-shell';
 
@@ -36,6 +40,11 @@ export interface WindowsOptions {
   onSessionEnd?(): void;
   /** Window shown/hidden by the user (close to tray, tray open). */
   onVisibilityChanged(visible: boolean): void;
+  /**
+   * A DSH turn finished while the window was out of sight: show the Windows
+   * notification. The page itself cannot ask for that permission.
+   */
+  onTurnFinished(): void;
   /**
    * Visibility/close events of the app-owned windows, already reduced to
    * booleans and enumerated causes so they can be logged without page content.
@@ -78,8 +87,16 @@ export class Windows {
   private sessionEnding = false;
   /** Last hand-off to the system browser, used to rate-limit remote requests. */
   private lastExternalHandoffAt = 0;
+  /** Turns the visible chat's running marker into finished-turn notifications. */
+  private readonly turnWatcher: TurnWatcher;
 
-  constructor(private readonly options: WindowsOptions) {}
+  constructor(private readonly options: WindowsOptions) {
+    this.turnWatcher = new TurnWatcher({
+      notify: () => this.options.onTurnFinished(),
+      userIsWatching: () => this.isMainFocused(),
+      debug: (message) => this.options.log.debug(message),
+    });
+  }
 
   /**
    * Create the main window once.
@@ -211,6 +228,10 @@ export class Windows {
     const view = new WebContentsView({
       webPreferences: {
         partition: PARTITION,
+        // A one-way observer that exposes nothing to the page: it
+        // reports the chat's running marker so the shell can notify when a turn
+        // finishes while the window is hidden in the tray.
+        preload: join(this.options.preloadDir, 'webui.js'),
         nodeIntegration: false,
         contextIsolation: true,
         sandbox: true,
@@ -218,6 +239,9 @@ export class Windows {
         allowRunningInsecureContent: false,
         webviewTag: false,
         spellcheck: true,
+        // Hidden-to-tray windows must keep applying WebSocket-driven updates so
+        // the observer sees the turn end without Chromium's timer throttling.
+        backgroundThrottling: false,
         // Packaged builds keep the debugger closed unless development is explicit.
         devTools: this.options.devToolsEnabled,
       },
@@ -274,7 +298,21 @@ export class Windows {
 
     contents.on('render-process-gone', (_event, details) => {
       this.options.log.error(`renderer gone: ${details.reason}`);
+      this.turnWatcher.reset();
       this.options.onRendererGone(details.reason);
+    });
+
+    // Full page navigations (reload, backend switch) replace the document: a
+    // turn state from the old page must not be mistaken for a finished turn.
+    contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) this.turnWatcher.reset();
+    });
+
+    // Scoped to this WebContents, so only the backend page's observer preload
+    // can feed the watcher; the page itself cannot reach this handler.
+    contents.ipc.on(TURN_STATE_CHANNEL, (_event: unknown, payload: unknown) => {
+      const snapshot = parseTurnSnapshot(payload);
+      if (snapshot !== null) this.turnWatcher.observe(snapshot);
     });
 
     this.backendView = view;
@@ -284,6 +322,7 @@ export class Windows {
   }
 
   private destroyBackendView(): void {
+    this.turnWatcher.reset();
     const view = this.backendView;
     this.backendView = null;
     this.layoutLogged = false;
@@ -503,6 +542,12 @@ export class Windows {
     return window !== null && window.isVisible();
   }
 
+  /** True only while the owner is actually looking at the app window. */
+  isMainFocused(): boolean {
+    const window = this.mainWindow;
+    return window !== null && window.isVisible() && window.isFocused();
+  }
+
   /**
    * Splash doubles as the reconnect overlay while the backend recovers.
    * When the app is hidden it is created without activation, so an always-on-top
@@ -667,6 +712,7 @@ export class Windows {
     const current = contents.getURL();
     const alreadyThere = current === target || current === origin;
     if (alreadyThere && options.force !== true) return;
+    this.turnWatcher.reset();
     if (this.loadInFlight !== null) {
       // Never race two navigations; a forced reload still happens afterwards,
       // because the in-flight document may predate the backend restart.

@@ -17,7 +17,7 @@ Windows
    ├─ settings window: local page, validated patch -> config.json
    ├─ popover window : frameless local page, same validated patch path
    └─ main window    : app-owned footer bar (local page + chrome preload)
-        └─ WebContentsView: partition "persist:wsl-web-shell", no preload, sandboxed
+        └─ WebContentsView: partition "persist:wsl-web-shell", turn-observer preload only, sandboxed
              ⇅ http://127.0.0.1:<port>
       Ubuntu (existing) → dsh web --host 127.0.0.1 --port <port> --no-open
 ```
@@ -261,8 +261,18 @@ leaves a loaded but unattached surface: the backend is healthy, the bar renders
 and the window shows only the app-owned page (issue #11).
 
 Backend view: `nodeIntegration:false`, `contextIsolation:true`,
-`sandbox:true`, `webSecurity:true`, no preload, `webviewTag:false`, menu bar
-hidden, devtools available only to the developer. The main window adds no
+`sandbox:true`, `webSecurity:true`, `webviewTag:false`, menu bar hidden,
+devtools available only to the developer. Its only preload is
+`src/preload/webui.ts`: an isolated-world turn observer that
+exposes nothing to the page, reads only the chat's running marker and visible
+conversation id, and sends them one-way over `webui:turn-state`; the main
+process accepts it only from that `WebContents` (`contents.ipc`). The view runs
+with `backgroundThrottling:false` so a hidden-to-tray page keeps applying
+WebSocket-driven DOM updates; `src/main/core/turn-notify.ts` turns the marker
+into one notification per finished turn (750 ms settle, no toast while the
+window is focused, quiet reset on conversation switch/reload/teardown) and
+`src/main/index.ts` shows it with Electron `Notification`, opening the main
+window on click. The main window adds no
 further privileges: its page is local, its preload exposes only named footer
 channels, and it may not navigate away from `file://` or open windows.
 
