@@ -35,20 +35,19 @@ credentials of the official Windows DeepSeek Harness are never touched. Because 
 your normal `~/.dsh` data as well.
 
 > **Release status.** The current published prerelease is
-> [`v0.1.0-beta.18`](https://github.com/triagmas/dsh-wsl/releases/tag/v0.1.0-beta.18) —
-> built from `main@0811c00` by Windows CI run
-> [`49655408199`](https://github.com/triagmas/dsh-wsl/actions/runs/49655408199). It ships
+> [`v0.1.0-beta.19`](https://github.com/triagmas/dsh-wsl/releases/tag/v0.1.0-beta.19) —
+> built from `main@be7149b` by Windows CI run
+> [`50966550795`](https://github.com/triagmas/dsh-wsl/actions/runs/50966550795). It ships
 > both variants from that one commit:
-> [`DSH-WSL-0.1.0-beta.18-x64-Portable.exe`](https://github.com/triagmas/dsh-wsl/releases/download/v0.1.0-beta.18/DSH-WSL-0.1.0-beta.15-x64-Portable.exe),
-> [`DSH-WSL-0.1.0-beta.18-x64-Setup.exe`](https://github.com/triagmas/dsh-wsl/releases/download/v0.1.0-beta.18/DSH-WSL-0.1.0-beta.15-x64-Setup.exe)
-> and [`SHA256SUMS.txt`](https://github.com/triagmas/dsh-wsl/releases/download/v0.1.0-beta.18/SHA256SUMS.txt).
+> [`DSH-WSL-0.1.0-beta.19-x64-Portable.exe`](https://github.com/triagmas/dsh-wsl/releases/download/v0.1.0-beta.19/DSH-WSL-0.1.0-beta.19-x64-Portable.exe),
+> [`DSH-WSL-0.1.0-beta.19-x64-Setup.exe`](https://github.com/triagmas/dsh-wsl/releases/download/v0.1.0-beta.19/DSH-WSL-0.1.0-beta.19-x64-Setup.exe)
+> and [`SHA256SUMS.txt`](https://github.com/triagmas/dsh-wsl/releases/download/v0.1.0-beta.19/SHA256SUMS.txt).
 > Since `v0.1.0-beta.13` the file names carry the beta number; the earlier
 > `DSH-WSL-0.1.0-x64-…` assets belong to `v0.1.0-beta.2` … `v0.1.0-beta.12`. There is no
-> stable release yet — every tag is a prerelease. This one adds no features: when the backend the
-> app attaches to stops accepting this profile's session, the app now reads the launch line of that
-> systemd invocation from the unit's journal (read-only) and attaches by itself instead of reporting
-> that the port belongs to another service; the splash sign-in field remains as the fallback
-> (issue #58).
+> stable release yet — every tag is a prerelease. This one adds Windows notifications when a DSH
+> turn finishes while the app window is out of sight: a one-way observer preload reads the chat's
+> running marker and the main process shows the toast, which opens the window on click. Only the
+> visible conversation is observed, and only while the app runs (issue #62).
 
 ## What you get
 
