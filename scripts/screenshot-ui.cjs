@@ -109,6 +109,8 @@ const splashAuthStatus = {
 };
 /** URLs the splash handed to `shell:authorize-external`. */
 const authorizations = [];
+/** Turn states the backend observer preload sent. */
+const turnStates = [];
 
 /** Patches received through `settings:save`, asserted below. */
 const saves = [];
@@ -141,6 +143,9 @@ function registerIpc() {
   });
   ipcMain.handle('settings:open-window', () => undefined);
   ipcMain.handle('settings:distros', () => ['Ubuntu', 'Ubuntu-24.04', 'Debian']);
+  ipcMain.on('webui:turn-state', (_event, payload) => {
+    turnStates.push(payload);
+  });
   ipcMain.handle('shell:status:get', () => splashAuthStatus);
   ipcMain.handle('shell:retry', () => undefined);
   ipcMain.handle('shell:open-logs', () => undefined);
@@ -364,6 +369,73 @@ async function checkUpdateWindows() {
 }
 
 /**
+ * The backend turn observer preload.
+ *
+ * A real sandboxed window loads the shipped preload with a page that carries the
+ * two chat markers DSH renders. The preload must report the initial idle state,
+ * a running turn, its end, and a switch to another conversation — while the
+ * page itself can see nothing of the observer.
+ */
+async function waitForTurnState(predicate) {
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    const last = turnStates[turnStates.length - 1];
+    if (last !== undefined && predicate(last)) return true;
+    await settle(50);
+  }
+  return false;
+}
+
+async function checkTurnObserver() {
+  const file = join(scratch, 'turn.html');
+  writeFileSync(
+    file,
+    '<!doctype html><meta charset="utf-8"><div id="root" data-conversation-session="sess-1"></div>',
+  );
+  const win = await windowFor(500, 300, 'webui.js', file);
+  const initial = await waitForTurnState(
+    (state) => state.running === false && state.session === 'sess-1',
+  );
+  check('the turn observer reports the idle conversation on load', initial, JSON.stringify(turnStates));
+
+  const exposed = await evaluate(
+    win,
+    "typeof window.require === 'undefined' && typeof window.ipcRenderer === 'undefined' && typeof window.process === 'undefined'",
+  );
+  check('the turn observer exposes nothing to the page', exposed === true, String(exposed));
+
+  await evaluate(
+    win,
+    `(() => {
+       const marker = document.createElement('div');
+       marker.id = 'running';
+       marker.setAttribute('data-chat-running', 'true');
+       document.getElementById('root').appendChild(marker);
+       return null;
+     })()`,
+  );
+  const started = await waitForTurnState(
+    (state) => state.running === true && state.session === 'sess-1',
+  );
+  check('the turn observer reports a running turn', started, JSON.stringify(turnStates));
+
+  await evaluate(win, "document.getElementById('running')?.remove(); null");
+  const ended = await waitForTurnState(
+    (state) => state.running === false && state.session === 'sess-1',
+  );
+  check('the turn observer reports the finished turn', ended, JSON.stringify(turnStates));
+
+  await evaluate(win, "document.getElementById('root').dataset.conversationSession = 'sess-2'; null");
+  const switched = await waitForTurnState(
+    (state) => state.running === false && state.session === 'sess-2',
+  );
+  check(
+    'the turn observer reports the visible conversation id',
+    switched,
+    JSON.stringify(turnStates),
+  );
+}
+
+/**
  * The splash sign-in form (issue #58). Runs in the real 440x320 window so a
  * layout that clips the field is caught here and not on the owner's screen.
  */
@@ -462,6 +534,7 @@ async function main() {
   await checkPopover();
   await checkUpdateWindows();
   await checkSplashAuthorize();
+  await checkTurnObserver();
   if (writeImages) await writeScreenshots(bar);
   const failed = results.filter((result) => !result.ok);
   if (failed.length > 0) {

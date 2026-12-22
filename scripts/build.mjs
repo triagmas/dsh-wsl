@@ -28,6 +28,7 @@ await build({ ...shared, entryPoints: [join(root, 'src/preload/settings.ts')], o
 await build({ ...shared, entryPoints: [join(root, 'src/preload/chrome.ts')], outfile: join(dist, 'preload/chrome.js') });
 await build({ ...shared, entryPoints: [join(root, 'src/preload/popover.ts')], outfile: join(dist, 'preload/popover.js') });
 await build({ ...shared, entryPoints: [join(root, 'src/preload/update.ts')], outfile: join(dist, 'preload/update.js') });
+await build({ ...shared, entryPoints: [join(root, 'src/preload/webui.ts')], outfile: join(dist, 'preload/webui.js') });
 
 for (const dir of ['splash', 'settings', 'chrome', 'popover', 'update']) {
   const from = join(root, 'src', dir);

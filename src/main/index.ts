@@ -4,7 +4,7 @@
  * Owns the single-instance lock, the supervisor lifetime, the tray, the
  * sandboxed backend window and the local splash/settings surfaces.
  */
-import { app, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
+import { app, dialog, ipcMain, Notification, shell, type IpcMainInvokeEvent } from 'electron';
 import { join } from 'node:path';
 import { writeFileSync } from 'node:fs';
 import { applyConfigPatch, requiresRestart } from './core/config.js';
@@ -180,6 +180,27 @@ async function bootstrap(): Promise<void> {
     },
     onExternalLink: (url: string) => {
       windows.openExternal(url);
+    },
+    onTurnFinished: () => {
+      // The WebUI has no notification of its own; the shell announces a finished
+      // turn from the main process while its window is out of sight.
+      if (!Notification.isSupported()) {
+        log.warn('turn finished but this system does not support notifications');
+        return;
+      }
+      try {
+        const notification = new Notification({
+          title: APP_DISPLAY_NAME,
+          body: 'The assistant has finished its turn.',
+        });
+        notification.on('click', () => {
+          windows.showMain();
+        });
+        notification.show();
+        log.info('turn finished notification shown');
+      } catch (error) {
+        log.warn(`turn finished notification failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+      }
     },
     onSessionEnd: () => {
       log.info('system session end: quitting gracefully');
