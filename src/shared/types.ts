@@ -128,6 +128,8 @@ export interface VersionSnapshot {
  * never queries WSL or runs a command itself.
  */
 export interface UpdateProbe {
+  /** SHA-256 of the immutable target snapshot this probe was built from. */
+  confirmationId: string;
   /** Version the executable on disk reports, `null` while unknown. */
   installed: string | null;
   /** Exact published version, `null` while the lookup has not succeeded. */
@@ -147,6 +149,14 @@ export interface UpdateProbe {
   state: 'pending' | 'installed' | 'unknown';
   /** The whole list can run as one script in a visible WSL console. */
   runAvailable: boolean;
+}
+
+/** What the update window sends back when the owner starts the console run. */
+export interface UpdateRunRequest {
+  /** Confirmation id of the probe the window is rendering. */
+  confirmationId: string;
+  /** The exact command list shown in the window. */
+  commands: string[];
 }
 
 /** What one console update changed, as the update window reports it. */

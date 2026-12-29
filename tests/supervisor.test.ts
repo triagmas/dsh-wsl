@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Supervisor } from '../src/main/core/supervisor.js';
+import { ShellError, Supervisor } from '../src/main/core/supervisor.js';
 import { createMemoryExternalStore } from '../src/main/core/external.js';
 import { createMemoryRegistry } from '../src/main/core/registry.js';
 import { backendProbe, createHarness, lastStatus, BACKEND_PID, BACKEND_START_TIME, PORT } from './helpers.js';
@@ -125,7 +125,11 @@ describe('supervisor startup', () => {
     const harness = createHarness({
       portState: 'occupied',
       registry,
-      wsl: { probe: () => null },
+      wsl: {
+        probe: () => {
+          throw new ShellError('unexpected', 'A WSL command timed out.', 'The distribution may be unresponsive.');
+        },
+      },
     });
     const supervisor = new Supervisor(harness.deps);
 
@@ -145,7 +149,12 @@ describe('supervisor startup', () => {
     const harness = createHarness({
       portState: 'occupied',
       registry,
-      wsl: { probe: (pid) => (probeWorks && pid === BACKEND_PID ? backendProbe() : null) },
+      wsl: {
+        probe: (pid) => {
+          if (!probeWorks) throw new ShellError('unexpected', 'A WSL command timed out.', 'The distribution may be unresponsive.');
+          return pid === BACKEND_PID ? backendProbe() : null;
+        },
+      },
     });
     const supervisor = new Supervisor(harness.deps);
 
@@ -498,6 +507,7 @@ describe('external backend expectation (boot race)', () => {
   it('hands the reserved port back once the launcher answers, and keeps WSL open after', async () => {
     const EXTERNAL_PID = 4711;
     let launcherUp = false;
+    let fallbackAlive = true;
     const external = createMemoryExternalStore(expectation());
     const harness = createHarness({
       portState: (port: number) => (port === PORT && launcherUp ? 'occupied' : 'free'),
@@ -505,7 +515,7 @@ describe('external backend expectation (boot race)', () => {
         portOwner: (port: number) => (port === PORT && launcherUp ? EXTERNAL_PID : null),
         probe: (pid: number) => {
           if (pid === EXTERNAL_PID) return backendProbe({ port: PORT });
-          if (pid === BACKEND_PID) return backendProbe({ port: PORT + 1 });
+          if (pid === BACKEND_PID) return fallbackAlive ? backendProbe({ port: PORT + 1 }) : null;
           return null;
         },
       },
@@ -513,6 +523,9 @@ describe('external backend expectation (boot race)', () => {
       attachWaitMs: 30,
       attachPollMs: 5,
     });
+    harness.wsl.signalHook = (pid) => {
+      if (pid === BACKEND_PID) fallbackAlive = false;
+    };
     const supervisor = new Supervisor(harness.deps);
     await supervisor.start();
     expect(harness.wsl.starts[0]?.port).toBe(PORT + 1);
@@ -559,6 +572,22 @@ describe('external backend expectation (boot race)', () => {
     await supervisor.healthTick();
     expect(harness.wsl.starts).toHaveLength(startsBefore);
     expect(harness.wsl.keepalives).toEqual([]);
+  });
+
+  it('refuses to pause when the backend identity changed after the window was filled', async () => {
+    const harness = createHarness();
+    const supervisor = new Supervisor(harness.deps);
+    await supervisor.start();
+    const current = supervisor.backendIdentity();
+
+    await expect(
+      supervisor.suspendForUpdate({ ...current, pid: BACKEND_PID + 1 }),
+    ).rejects.toThrow(/changed after the update window/i);
+
+    // Rejected before any pause or signal: the backend stays READY and untouched.
+    expect(supervisor.state).toBe('READY');
+    expect(harness.wsl.signals).toHaveLength(0);
+    expect(harness.wsl.starts).toHaveLength(1);
   });
 
   it('resumes after the console update and brings the backend back', async () => {
@@ -709,18 +738,25 @@ describe('external backend expectation (boot race)', () => {
   });
 
   it('stops its fallback backend with its own port before serving again', async () => {
+    let alive = true;
     const harness = createHarness({
       portState: 'free',
       // The command line of the running process names the fallback port it was
       // started with, not the port the next start is configured for.
       wsl: {
         probe: (pid: number) =>
-          pid === BACKEND_PID ? backendProbe({ port: harness.wsl.lastStartPort() }) : null,
+          alive && pid === BACKEND_PID ? backendProbe({ port: harness.wsl.lastStartPort() }) : null,
       },
       external: createMemoryExternalStore(expectation()),
       attachWaitMs: 30,
       attachPollMs: 5,
     });
+    harness.wsl.signalHook = () => {
+      alive = false;
+    };
+    harness.wsl.startHook = () => {
+      alive = true;
+    };
     const supervisor = new Supervisor(harness.deps);
     await supervisor.start();
     expect(harness.wsl.starts[0]?.port).toBe(PORT + 1);
@@ -738,16 +774,23 @@ describe('external backend expectation (boot race)', () => {
   });
 
   it('takes the reserved port back on an explicit restart', async () => {
+    let alive = true;
     const harness = createHarness({
       portState: 'free',
       wsl: {
         probe: (pid: number) =>
-          pid === BACKEND_PID ? backendProbe({ port: harness.wsl.lastStartPort() }) : null,
+          alive && pid === BACKEND_PID ? backendProbe({ port: harness.wsl.lastStartPort() }) : null,
       },
       external: createMemoryExternalStore(expectation()),
       attachWaitMs: 30,
       attachPollMs: 5,
     });
+    harness.wsl.signalHook = () => {
+      alive = false;
+    };
+    harness.wsl.startHook = () => {
+      alive = true;
+    };
     const supervisor = new Supervisor(harness.deps);
     await supervisor.start();
     expect(harness.wsl.starts[0]?.port).toBe(PORT + 1);

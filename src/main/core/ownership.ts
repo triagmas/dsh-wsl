@@ -6,7 +6,7 @@
  * command line still is our `dsh web --host 127.0.0.1 --port <port>` launch.
  * Port reachability alone never grants ownership.
  */
-import type { ProcessProbe } from '../wsl/output.js';
+import type { ProcessProbe, ProcessProbeOutcome } from '../wsl/output.js';
 
 export interface OwnedServerRecord {
   presetId: string;
@@ -21,6 +21,9 @@ export interface OwnedServerRecord {
 }
 
 export type OwnershipVerdict = 'owned' | 'foreign' | 'gone';
+
+/** Verdict when the probe itself could not establish anything. */
+export type OwnershipClassification = OwnershipVerdict | 'unknown';
 
 export interface OwnershipExpectation {
   port: number;
@@ -67,6 +70,21 @@ export function looksLikeOurBackend(probe: ProcessProbe, expectation: OwnershipE
 export function verifyOwnership(probe: ProcessProbe | null, expectation: OwnershipExpectation): OwnershipVerdict {
   if (probe === null) return 'gone';
   if (probe.startTime === '') return 'gone';
+  if (probe.state === 'Z' || probe.state === 'X') return 'gone';
   if (expectation.startTime != null && probe.startTime !== expectation.startTime) return 'gone';
   return looksLikeOurBackend(probe, expectation) ? 'owned' : 'foreign';
+}
+
+/**
+ * Interpret a probe outcome: only an explicit `gone` counts as absence.
+ * A timeout, unreadable procfs or malformed output is `unknown` and every
+ * caller has to preserve the ownership proof and avoid signals.
+ */
+export function verifyOwnershipOutcome(
+  outcome: ProcessProbeOutcome,
+  expectation: OwnershipExpectation,
+): OwnershipClassification {
+  if (outcome.status === 'unknown') return 'unknown';
+  if (outcome.status === 'gone') return 'gone';
+  return verifyOwnership(outcome.probe, expectation);
 }

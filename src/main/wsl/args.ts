@@ -179,19 +179,33 @@ export const RESOLVE_RUNTIME_SCRIPT = [
 ].join(' ');
 
 /**
- * Read start time and command line of a Linux PID. The start time guards
- * against PID reuse; the command line proves the process is our backend.
+ * Exit codes of the read-only process probe.
+ *
+ * Only `PROCESS_GONE_EXIT` proves absence (`/proc/<pid>` is gone or the process
+ * is a zombie). Every other non-zero code is "unknown": the caller must preserve
+ * the ownership record and must not signal or replace anything.
+ */
+export const PROCESS_GONE_EXIT = 44;
+
+/**
+ * Read start time, state and command line of a Linux PID. The start time guards
+ * against PID reuse; the state detects a zombie that no longer serves; the
+ * command line proves the process is our backend.
  */
 export const PROBE_PROCESS_SCRIPT = [
   'pid="$1";',
+  `[ -d "/proc/$pid" ] || exit ${PROCESS_GONE_EXIT};`,
   '[ -r "/proc/$pid/stat" ] || exit 10;',
   '[ -r "/proc/$pid/cmdline" ] || exit 11;',
   'read -r st < "/proc/$pid/stat" || exit 12;',
   'rest=${st##*) };',
   'set -- $rest;',
   '[ $# -ge 20 ] || exit 13;',
+  'state="$1";',
+  'case "$state" in Z|X) exit 44 ;; esac;',
   'shift 19;',
   'printf "starttime=%s\\n" "$1";',
+  'printf "state=%s\\n" "$state";',
   'printf "cmdline="; tr "\\000" " " < "/proc/$pid/cmdline"; printf "\\n"',
 ].join(' ');
 
@@ -473,16 +487,82 @@ export function buildFindKeepaliveArgs(distro: string, nodePath: string): string
   ];
 }
 
-/** POSIX signal delivery by number-free name to one verified PID. */
-export function buildSignalArgs(distro: string, pid: number, signal: 'TERM' | 'KILL'): string[] {
+/** Exit codes of the guarded signal script. */
+export const SIGNAL_GONE_EXIT = 44;
+export const SIGNAL_MISMATCH_EXIT = 45;
+export const SIGNAL_FOREIGN_EXIT = 46;
+export const SIGNAL_ERROR_EXIT = 47;
+
+/**
+ * Re-read the process identity inside the distribution immediately before the
+ * signal is delivered.
+ *
+ * A probe followed by a separate `wsl.exe` signal has a window in which the PID
+ * can be recycled or the command line can change. This script checks start time,
+ * state, command line, profile, host and port again in the same shell invocation
+ * and only then delivers the named signal. It is not a pidfd: the residual
+ * check-to-kill window is unavoidable with `/proc` + `kill`, which is why exit
+ * codes distinguish gone, mismatch, foreign and failure instead of reporting
+ * success blindly.
+ */
+function signalScript(signal: 'TERM' | 'KILL'): string {
+  return [
+    'start="$1"; port="$2"; pid="$3"',
+    `[ -d "/proc/$pid" ] || exit ${SIGNAL_GONE_EXIT}`,
+    `[ -r "/proc/$pid/stat" ] || exit ${SIGNAL_ERROR_EXIT}`,
+    `read -r st < "/proc/$pid/stat" || exit ${SIGNAL_ERROR_EXIT}`,
+    'rest=${st##*) }',
+    'set -- $rest',
+    `[ $# -ge 20 ] || exit ${SIGNAL_ERROR_EXIT}`,
+    'state="$1"',
+    `case "$state" in Z|X) exit ${SIGNAL_GONE_EXIT} ;; esac`,
+    'shift 19',
+    'cur="$1"',
+    `[ "$cur" = "$start" ] || exit ${SIGNAL_MISMATCH_EXIT}`,
+    `[ -r "/proc/$pid/cmdline" ] || exit ${SIGNAL_ERROR_EXIT}`,
+    `cmd="$(tr "\\000" " " < "/proc/$pid/cmdline" 2>/dev/null)" || exit ${SIGNAL_ERROR_EXIT}`,
+    `case " $cmd " in *dsh*) ;; *) exit ${SIGNAL_FOREIGN_EXIT} ;; esac`,
+    'seen_web=no; seen_host=no; seen_port=no; prev=""',
+    'oldifs="$IFS"; IFS=" "',
+    'for tok in $cmd; do',
+    'case "$tok" in web) seen_web=yes ;; esac',
+    'if [ "$prev" = "--host" ] && [ "$tok" = "127.0.0.1" ]; then seen_host=yes; fi',
+    'if [ "$prev" = "--port" ] && [ "$tok" = "$port" ]; then seen_port=yes; fi',
+    'prev="$tok"',
+    'done',
+    'IFS="$oldifs"',
+    `[ "$seen_web" = yes ] && [ "$seen_host" = yes ] && [ "$seen_port" = yes ] || exit ${SIGNAL_FOREIGN_EXIT}`,
+    `kill -s ${signal} "$pid" 2>/dev/null || exit ${SIGNAL_ERROR_EXIT}`,
+  ].join('\n');
+}
+
+export interface SignalIdentity {
+  /** `/proc/<pid>/stat` field 22, verified again inside the signal script. */
+  startTime: string;
+  /** Port the backend serves on, verified in its command line. */
+  port: number;
+}
+
+/** POSIX signal delivery by number-free name to one re-verified PID. */
+export function buildSignalArgs(
+  distro: string,
+  pid: number,
+  signal: 'TERM' | 'KILL',
+  identity: SignalIdentity,
+): string[] {
+  if (typeof identity.startTime !== 'string' || !/^\d{1,20}$/.test(identity.startTime)) {
+    throw new ArgumentError('invalid-process-start-time');
+  }
   return [
     '-d',
     assertDistroName(distro),
     '--exec',
     '/bin/sh',
     '-c',
-    `kill -s ${signal} "$1" 2>/dev/null || exit 1`,
+    signalScript(signal),
     SCRIPT_ARGV0,
+    identity.startTime,
+    String(assertPort(identity.port)),
     String(assertLinuxPid(pid)),
   ];
 }

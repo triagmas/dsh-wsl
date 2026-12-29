@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { INSPECT_SCRIPT } from '../src/main/wsl/inspect.js';
 import { parseSharedDshReport } from '../src/main/core/dsh-locate.js';
+import { buildManualUpdatePlan } from '../src/main/core/manual-update.js';
 
 const SH = existsSync('/bin/sh') ? '/bin/sh' : null;
 const skip = SH === null || process.platform === 'win32';
@@ -43,8 +44,8 @@ interface Sandbox {
  * `~/.local/lib/node_modules`, while the npm the probe finds reports a *different*
  * global prefix (`~/.local/node`), exactly as after a Node.js reinstall.
  */
-function sandbox(options: { npmPrefix: string; packagePrefix?: string | null }): Sandbox {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-inspect-'));
+function sandbox(options: { npmPrefix: string; packagePrefix?: string | null; rootPrefix?: string }): Sandbox {
+  const root = mkdtempSync(options.rootPrefix ?? join(tmpdir(), 'dsh-inspect-'));
   roots.push(root);
   const home = join(root, 'home');
   const bin = join(root, 'tools');
@@ -168,6 +169,111 @@ describe.skipIf(skip)('inspection script prefix detection', () => {
     expect(report.installation?.manager).toBe('npm');
     expect(report.installation?.prefix).toBe(npmPrefix);
     expect(report.installation?.packageDir).toBe(join(npmPrefix, 'lib', 'node_modules', '@deepseek-ai', 'dsh'));
+  });
+
+
+  it('attributes pnpm and its global root when the executable lives in the pnpm store', () => {
+    const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'), packagePrefix: null });
+    rmSync(box.dsh, { force: true });
+    const globalDir = join(box.home, '.local', 'share', 'pnpm', 'global');
+    const root = join(globalDir, '5', 'node_modules');
+    const pkg = join(root, '@deepseek-ai', 'dsh');
+    mkdirSync(join(pkg, 'lib'), { recursive: true });
+    const entry = join(pkg, 'lib', 'bin.js');
+    writeFileSync(entry, "#!/bin/sh\nprintf 'dsh 0.2.2-rc.3\\n'\n");
+    chmodSync(entry, 0o755);
+    writeFileSync(join(pkg, 'package.json'), '{"name":"@deepseek-ai/dsh","version":"0.2.2-rc.3"}');
+    symlinkSync(entry, box.dsh);
+
+    // pnpm reports the package root (pnpm root -g); the fake never runs a real pnpm.
+    const pnpm = join(box.home, '.local', 'bin', 'pnpm');
+    writeFileSync(pnpm, `#!/bin/sh\nif [ "$1" = root ]; then printf '%s\\n' '${root}'; exit 0; fi\nexit 1\n`);
+    chmodSync(pnpm, 0o755);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.found).toBe(true);
+    expect(report.installation?.manager).toBe('pnpm');
+    expect(report.installation?.prefix).toBe(root);
+    expect(report.installation?.packageDir).toBe(pkg);
+    expect(report.installation?.managerPath).toBe(pnpm);
+    const plan = buildManualUpdatePlan({
+      installation: report.installation,
+      target: '0.2.3',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('pending');
+    expect(plan.commands).toEqual([
+      `"${pnpm}" add -g --global-dir "${globalDir}" @deepseek-ai/dsh@0.2.3`,
+    ]);
+  });
+
+  it('keeps paths with spaces intact through the report and the install command', () => {
+    const box = sandbox({
+      npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'),
+      rootPrefix: join(tmpdir(), 'dsh inspect '),
+    });
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.found).toBe(true);
+    expect(report.installation?.path).toBe(box.dsh);
+    expect(report.installation?.manager).toBe('npm');
+    expect(report.installation?.managerPath).toBe(join(box.home, '.local', 'bin', 'npm'));
+    expect(report.installation?.prefix).toBe(join(box.home, '.local'));
+    expect(report.installation?.packageDir).toBe(
+      join(box.home, '.local', 'lib', 'node_modules', '@deepseek-ai', 'dsh'),
+    );
+    const plan = buildManualUpdatePlan({
+      installation: report.installation,
+      target: '0.2.3',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('pending');
+    expect(plan.commands).toEqual([
+      `"${join(box.home, '.local', 'bin', 'npm')}" install -g --prefix "${join(box.home, '.local')}" @deepseek-ai/dsh@0.2.3`,
+    ]);
+  });
+
+  it('picks the manager whose prefix contains the verified executable, not the first npm', () => {
+    const box = sandbox({ npmPrefix: '/tmp/does-not-exist', packagePrefix: null });
+    rmSync(box.dsh, { force: true });
+    const prefixA = join(box.root, 'prefix-a');
+    const prefixB = join(box.root, 'prefix-b');
+    installAt(prefixA);
+    const entryB = installAt(prefixB);
+    symlinkSync(entryB, box.dsh);
+
+    // The first npm (home) reports a real prefix with another copy of the
+    // package; the second npm (PATH) reports the prefix the executable belongs to.
+    writeFileSync(
+      join(box.home, '.local', 'bin', 'npm'),
+      `#!/bin/sh\nprintf '%s\\n' '${prefixA}'\n`,
+    );
+    chmodSync(join(box.home, '.local', 'bin', 'npm'), 0o755);
+    const secondNpm = join(box.bin, 'npm');
+    writeFileSync(secondNpm, `#!/bin/sh\nprintf '%s\\n' '${prefixB}'\n`);
+    chmodSync(secondNpm, 0o755);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.installation?.manager).toBe('npm');
+    expect(report.installation?.managerPath).toBe(secondNpm);
+    expect(report.installation?.prefix).toBe(prefixB);
+    expect(report.installation?.packageDir).toBe(
+      join(prefixB, 'lib', 'node_modules', '@deepseek-ai', 'dsh'),
+    );
+
+    const plan = buildManualUpdatePlan({
+      installation: report.installation,
+      target: '0.2.3',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('pending');
+    expect(plan.commands).toEqual([
+      `"${secondNpm}" install -g --prefix "${prefixB}" @deepseek-ai/dsh@0.2.3`,
+    ]);
+    expect(plan.commands[0]).not.toContain(prefixA);
   });
 
   // `test -w` is true for root regardless of the mode, so this case can only say

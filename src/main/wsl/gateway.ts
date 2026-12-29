@@ -10,7 +10,7 @@ import type {
 import { parseSharedDshReport } from '../core/dsh-locate.js';
 import { ShellError } from '../core/supervisor.js';
 import type { Logger } from '../core/logger.js';
-import type { ProcessProbe } from './output.js';
+import type { ProcessProbeOutcome, SignalOutcome } from './output.js';
 import { parseDshVersion } from '../core/versions.js';
 import { describeError } from '../core/diagnostics.js';
 import {
@@ -36,6 +36,10 @@ import {
   buildResolveRuntimeArgs,
   buildSignalArgs,
   buildStartServerArgs,
+  PROCESS_GONE_EXIT,
+  SIGNAL_GONE_EXIT,
+  SIGNAL_MISMATCH_EXIT,
+  SIGNAL_FOREIGN_EXIT,
 } from './args.js';
 import { buildInspectArgs } from './inspect.js';
 import {
@@ -447,10 +451,24 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
       return parsed;
     },
 
-    async probeProcess(distro: string, pid: number): Promise<ProcessProbe | null> {
-      const result = await run(buildProbeProcessArgs(distro, pid), 10_000);
-      if (result.code !== 0) return null;
-      return parseProcessProbe(result.stdout);
+    async probeProcess(distro: string, pid: number): Promise<ProcessProbeOutcome> {
+      try {
+        const result = await run(buildProbeProcessArgs(distro, pid), 10_000);
+        if (result.code === PROCESS_GONE_EXIT) return { status: 'gone' };
+        if (result.code !== 0) {
+          options.log.warn(`process probe for pid ${pid} failed (code=${result.code ?? 'null'})`);
+          return { status: 'unknown', reason: `process probe exited with code ${result.code ?? 'null'}` };
+        }
+        const probe = parseProcessProbe(result.stdout);
+        if (probe === null) {
+          options.log.warn(`process probe for pid ${pid} produced an unrecognised report`);
+          return { status: 'unknown', reason: 'process probe output was not recognised' };
+        }
+        return { status: 'present', probe };
+      } catch (error) {
+        options.log.warn(`process probe for pid ${pid} failed: ${describeError(error)}`);
+        return { status: 'unknown', reason: describeError(error) };
+      }
     },
 
     async findPortOwner(distro: string, port: number, nodePath: string | null): Promise<number | null> {
@@ -528,10 +546,25 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
       }
     },
 
-    async signal(distro, pid, signal) {
-      const result = await run(buildSignalArgs(distro, pid, signal), 10_000);
-      if (result.code !== 0) {
-        options.log.warn(`signal ${signal} to pid ${pid} was not delivered (code=${result.code ?? 'null'})`);
+    async signal(distro, pid, signal, identity): Promise<SignalOutcome> {
+      try {
+        const result = await run(buildSignalArgs(distro, pid, signal, identity), 10_000);
+        switch (result.code) {
+          case 0:
+            return { status: 'delivered' };
+          case SIGNAL_GONE_EXIT:
+            return { status: 'gone' };
+          case SIGNAL_MISMATCH_EXIT:
+          case SIGNAL_FOREIGN_EXIT:
+            options.log.warn(`signal ${signal} to pid ${pid} was withheld: process identity did not match`);
+            return { status: 'mismatch' };
+          default:
+            options.log.warn(`signal ${signal} to pid ${pid} was not delivered (code=${result.code ?? 'null'})`);
+            return { status: 'error', message: `signal ${signal} to pid ${pid} failed (code=${result.code ?? 'null'})` };
+        }
+      } catch (error) {
+        options.log.warn(`signal ${signal} to pid ${pid} failed: ${describeError(error)}`);
+        return { status: 'error', message: describeError(error) };
       }
     },
   };

@@ -9,7 +9,7 @@
  *
  * Pure module: no fs, no Electron, no process spawning.
  */
-import { isValidRuntimeBinary } from './isolation.js';
+import { isQuotablePath } from './safe-path.js';
 
 /** Where the launcher found the executable. */
 export type DshSource = 'login-shell' | 'path' | 'fallback' | 'custom';
@@ -32,8 +32,11 @@ export interface DshInstallation {
   packageDir: string | null;
   /** True when the prefix can be written without sudo/UAC. */
   writable: boolean;
-  /** npm executable that may be used for the update, `null` when missing. */
-  npmPath: string | null;
+  /**
+   * Absolute path of the package manager binary that reported this installation
+   * (npm or pnpm), `null` when it could not be identified safely.
+   */
+  managerPath: string | null;
   source: DshSource;
   /** Number of processes running from this installation that the app does not own. */
   foreignProcesses: number;
@@ -60,12 +63,19 @@ export interface DshInstallation {
 /** Marker the inspection script prints before every `key=value` line. */
 export const INSPECT_MARKER = '__dsh_wsl_inspect__';
 
-// Commas are needed for the pid list (`foreignpids=194,500`); every other value
-// is still validated on its own where it is used (paths, versions, counts).
-const SAFE_MARKER_VALUE = /^[\w./@+,-]*$/;
+// Commas are needed for the pid list (`foreignpids=194,500`), and spaces are
+// allowed in installation paths (quoted in commands, validated by isQuotablePath).
+// Every other value is still validated on its own where it is used.
+const SAFE_MARKER_VALUE = /^[\w./@+, -]*$/;
+
+const EXACT_VERSION = /^\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[0-9A-Za-z][0-9A-Za-z.-]{0,31})?$/;
 
 function asPath(value: string): string | null {
-  return isValidRuntimeBinary(value) ? value : null;
+  return isQuotablePath(value) ? value : null;
+}
+
+function asVersion(value: string): string | null {
+  return EXACT_VERSION.test(value) ? value : null;
 }
 
 function asCount(value: string): number {
@@ -119,10 +129,10 @@ export function parseSharedDshReport(text: string): SharedDshReport {
 
   const prefix = asPath(fields.get('prefix') ?? '');
   const packageDir = asPath(fields.get('package') ?? '');
-  const npmPath = asPath(fields.get('npm') ?? '');
-  const version = (fields.get('version') ?? '') || null;
+  const managerPath = asPath(fields.get('managerbin') ?? '');
+  const version = asVersion(fields.get('version') ?? '');
   const loginShellRealPath = asPath(fields.get('loginreal') ?? '');
-  const loginShellVersion = (fields.get('loginversion') ?? '') || null;
+  const loginShellVersion = asVersion(fields.get('loginversion') ?? '');
 
   return {
     found: true,
@@ -136,7 +146,7 @@ export function parseSharedDshReport(text: string): SharedDshReport {
       prefix,
       packageDir,
       writable: fields.get('writable') === 'yes',
-      npmPath,
+      managerPath,
       source: asSource(fields.get('source') ?? ''),
       foreignProcesses: asCount(fields.get('foreign') ?? '0'),
       foreignPids: asPids(fields.get('foreignpids') ?? ''),

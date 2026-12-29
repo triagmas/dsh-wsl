@@ -71,6 +71,14 @@ function createHarness(config: Partial<AppConfig> = {}): Harness {
       return pid === BACKEND_PID ? backendProbe({ port: wsl.lastStartPort() }) : null;
     },
   });
+  // Once a signal is delivered the fake process is gone; a fresh start
+  // brings the simulated backend back.
+  wsl.signalHook = () => {
+    mode.value = 'gone';
+  };
+  wsl.startHook = () => {
+    mode.value = 'alive';
+  };
   const web = new FakeWeb({ health: () => health.value });
   const registry = createMemoryRegistry();
   return {

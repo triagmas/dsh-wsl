@@ -86,17 +86,44 @@ export function parsePidMarker(text: string): number | null {
 
 export interface ProcessProbe {
   startTime: string;
+  /** `/proc/<pid>/stat` field 3, when the probe reported it. */
+  state?: string;
   argv: string[];
   cmdline: string;
 }
+
+/**
+ * Result of a process probe, with the three states kept explicit.
+ *
+ * `gone` is proof that `/proc/<pid>` disappeared (or the process is a zombie);
+ * `unknown` is a timeout, unreadable procfs, an unrecognised report or any other
+ * nonzero exit and must never be treated as gone.
+ */
+export type ProcessProbeOutcome =
+  | { status: 'present'; probe: ProcessProbe }
+  | { status: 'gone' }
+  | { status: 'unknown'; reason: string };
+
+/** Result of a guarded signal delivery. */
+export type SignalOutcome =
+  | { status: 'delivered' }
+  | { status: 'gone' }
+  | { status: 'mismatch' }
+  | { status: 'error'; message: string };
 
 /** Parse the output of `PROBE_PROCESS_SCRIPT`. */
 export function parseProcessProbe(text: string): ProcessProbe | null {
   const startMatch = /starttime=(\d+)/.exec(text);
   const cmdMatch = /cmdline=([\s\S]*?)\s*$/m.exec(text);
   if (startMatch === null || cmdMatch === null) return null;
+  const stateMatch = /^state=([A-Za-z?])$/m.exec(text);
   const cmdline = (cmdMatch[1] ?? '').trim();
-  return { startTime: startMatch[1] ?? '', cmdline, argv: cmdline.split(' ').filter(Boolean) };
+  return {
+    startTime: startMatch[1] ?? '',
+    ...(stateMatch === null ? {} : { state: stateMatch[1] ?? undefined }),
+    cmdline,
+    argv: cmdline.split(' ').filter(Boolean),
+  };
 }
 
 /** Strip ANSI escapes so captured backend output stays readable and matchable. */

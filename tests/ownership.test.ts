@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   parseOwnedServerRecord,
   verifyOwnership,
+  verifyOwnershipOutcome,
   type OwnedServerRecord,
 } from '../src/main/core/ownership.js';
 import { createMemoryRegistry } from '../src/main/core/registry.js';
@@ -39,6 +40,20 @@ describe('verifyOwnership', () => {
   it('treats a vanished process as gone', () => {
     expect(verifyOwnership(null, { port: 3080 })).toBe('gone');
     expect(verifyOwnership({ startTime: '', cmdline: '', argv: [] }, { port: 3080 })).toBe('gone');
+  });
+
+  it('treats a zombie as gone, not as a live owned backend', () => {
+    expect(verifyOwnership(backendProbe({ state: 'Z' }), { port: 3080, startTime: record.startTime })).toBe('gone');
+    expect(verifyOwnership(backendProbe({ state: 'X' }), { port: 3080, startTime: record.startTime })).toBe('gone');
+  });
+
+  it('keeps an inconclusive probe unknown instead of treating it as gone', () => {
+    expect(verifyOwnershipOutcome({ status: 'unknown', reason: 'timeout' }, { port: 3080 })).toBe('unknown');
+    expect(verifyOwnershipOutcome({ status: 'gone' }, { port: 3080 })).toBe('gone');
+    expect(verifyOwnershipOutcome({ status: 'present', probe: backendProbe() }, { port: 3080 })).toBe('owned');
+    expect(verifyOwnershipOutcome({ status: 'present', probe: backendProbe({ port: 3090 }) }, { port: 3080 })).toBe(
+      'foreign',
+    );
   });
 });
 

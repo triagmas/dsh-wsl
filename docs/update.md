@@ -18,10 +18,10 @@ window the owner can watch and close.
 ## What the button runs
 
 The script is built by the pure `buildUpdateScript()` in
-`src/main/core/update-console.ts` from the plan's command list, so the window shows
-exactly what will run. It refuses to build when a line contains a quote or a newline,
-or when the log path is not absolute — neither can come from the plan, so their
-presence means something else was built.
+`src/main/core/update-console.ts` from the frozen snapshot's command list and launch
+Node.js path, so the window shows exactly what will run. It refuses to build when a line
+contains a quote or a newline, or when the log path is not absolute — neither can come
+from the plan, so their presence means something else was built.
 
 The script:
 
@@ -83,11 +83,23 @@ off (beta.12: `detached` maps to `DETACHED_PROCESS` and breaks console behaviour
 
 ## The app pauses while the console runs
 
-While the console owns the backend, `Supervisor.suspendForUpdate()` sets a pause flag:
+While the console owns the backend, `Supervisor.suspendForUpdate(expected)` sets a
+pause flag:
 
-- the app stops the backend it started itself, through the existing ownership-proven
+- it first confirms that the live backend kind, PID, start time and port still match
+  the snapshot the owner confirmed; a changed backend is refused before any pause,
+  signal or stop;
+- the app stops the backend it started itself through the fail-closed
   `stopOwnedServer()` path — the console never kills a pid it did not start, and the
-  plan no longer contains `kill <pid>; sleep 2`;
+  plan no longer contains `kill <pid>; sleep 2`. Only an explicit probe proving the PID
+  absent (`/proc/<pid>` gone or a zombie) is `gone`; a probe timeout, other nonzero
+  exit, malformed report or spawn failure is `unknown`, keeps the ownership record and
+  sends no signal. TERM/KILL are delivered by a guarded script that re-checks start
+  time, state, command line, host and port immediately before the kill; a failed
+  signal, a surviving process after KILL, or an uncheckable process leaves the proof
+  in place, reports a terminal error and starts no replacement. Attached or foreign
+  processes never receive a signal, and clearing a record touches only the record
+  naming the stopped PID;
 - recovery, health checks, hand-back and the distribution keepalive re-arm all stay
   quiet. Left running, the supervisor would read the unit stop as a lost backend and
   start its own from the files npm is replacing (the beta.6 `EADDRINUSE` bug).
@@ -122,9 +134,21 @@ says the installation is already newer.
 **Check again** runs a fresh read-only inspection. After a console run the window
 re-reads the installation and reports the console exit code, the installed version,
 the log path and, when the version did not move, the one line that installs the
-previous version again. Success is decided by the version the app reads afterwards,
-not by the exit code: a console the owner closed reports a signal, and npm can fail
-after writing.
+previous version again. Success is decided by the version read afterwards from the
+**exact executable and real path** the snapshot inspected — another `dsh` appearing
+first on `PATH` cannot make a failed update look successful. It is not decided by the
+exit code: a console the owner closed reports a signal, and npm can fail after writing.
+
+Every probe shown by the window carries a `confirmationId`: the SHA-256 of an
+immutable target snapshot (distribution, `dsh` path and real path, manager binary,
+prefix, package directory, target version, backend kind/PID/start time/port/unit,
+command list and launch parameters). Pressing **Run in WSL console** sends that id
+with the displayed list. The app waits for any settings save already in flight,
+re-captures the live target, and refuses any difference field by field before the
+supervisor is paused, the backend is stopped or the console starts; the window then
+shows the refreshed plan for a new confirmation. Settings saves and supervisor
+operations (Restart, Retry, Authorize) are serialized with the run: earlier ones
+finish before the comparison, those requested while the run is active are refused.
 
 What the result says about the **backend** comes from the supervisor's own state
 (`supervisor.getStatus().state`) read after the resume, never from the version:
@@ -147,12 +171,19 @@ The plan is built by the pure `buildManualUpdatePlan()` in
 | the manager, installed version or target is unknown | no command, only an explanation | no |
 | the published version could not be checked | no command: the cached target is not presented as current | no |
 
-`npm install -g` is bound to the inspected installation (`"<npmPath>" install -g --prefix "<prefix>"`)
-whenever both are known and safe to quote, because a bare command installs into
-whatever prefix the owner's own terminal resolves. When the prefix is not writable by
-the owner, the install line itself is escalated (`sudo env "PATH=$PATH" "<npm>" …`)
-and the description says so — that is part of every pending branch, not only the
-system-unit one.
+The install command is bound to the inspected installation:
+`"<managerPath>" install -g --prefix "<prefix>" @deepseek-ai/dsh@<version>` for npm and
+`"<managerPath>" add -g --global-dir "<globalDir>" @deepseek-ai/dsh@<version>` for pnpm
+(`<globalDir>` is derived from pnpm's `<globalDir>/<store-major>/node_modules` root). A
+bare command is never used, because it would install into whatever prefix the owner's
+own terminal resolves. The manager binary is attributed only when the resolved `dsh`
+lives inside the package directory of the prefix that manager reports (or, for issue
+#55, inside a known npm global prefix after a Node.js reinstall); otherwise the plan
+shows an explicit explanation and no command. Paths with spaces are accepted and
+always quoted; quotes, shell metacharacters, control characters, `..` and ambiguous
+segments are rejected. When the prefix is not writable by the owner, the install line
+itself is escalated (`sudo env "PATH=$PATH" "<managerPath>" …`) and the description
+says so — that is part of every pending branch, not only the system-unit one.
 
 `npm install -g` and `pnpm add -g` are the only install forms. The target must be an
 exact version: ranges, tags and anything a shell could interpret are refused. A unit
@@ -172,11 +203,16 @@ operands. It only reads:
 1. the executable a login shell resolves, the minimal `--exec` path, or the
    configured path;
 2. `readlink -f`, the package directory and `package.json` identity;
-3. `npm prefix -g` / `pnpm root -g` and whether the prefix is writable; when the npm
-   prefix does not contain the package (a Node.js reinstall moves it, #55), the known
-   global prefixes `~/.local`, `/usr/local`, `~/.npm-global` and `/usr` are tried, and a
-   candidate counts only when `readlink -f` of the executable really lands inside the
-   package directory;
+3. `npm prefix -g` / `pnpm root -g` and whether the prefix is writable. Standard npm and
+   pnpm locations and every `PATH` directory are tried; a manager is attributed only
+   when its reported prefix contains the resolved executable's package directory
+   (`lib/node_modules/<pkg>`, `node_modules/<pkg>` for npm, `<root>/<pkg>` for pnpm).
+   When the npm prefix no longer contains the package (a Node.js reinstall moves it,
+   #55), the known npm global prefixes `~/.local`, `/usr/local`, `~/.npm-global` and
+   `/usr` are tried only after the reported pnpm root, and a candidate counts only when
+   `readlink -f` of the executable really lands inside the package directory. The
+   reporting manager binary path (`managerbin`) is printed and validated together with
+   prefix and package directory;
 4. `/proc` for other processes running from the same real path;
 5. the versions reported by the app executable and by the login-shell executable.
 
@@ -198,11 +234,16 @@ Channels: `footer:open-update`, `update:probe`, `update:recheck`, `update:run`,
 run can be in flight at a time. The page performs no network I/O and has no password
 field.
 
-`update:run` carries the **command list the page is rendering**. The main process
-rebuilds the plan (it needs the current installation and Node.js path) and refuses the
-run when the rebuilt list differs, because the window may have been filled minutes
-earlier and a service can start or a release appear in between. The page then re-reads
-the installation and asks again instead of running something the owner never saw.
+`update:run` carries the **confirmation id of the rendered snapshot and the command
+list the page is showing**. The main process does not run the list it receives as a
+source of truth: it re-captures the complete live target (installation, provenance,
+published version, backend identity, unit, commands, launch parameters), compares it
+field by field with the confirmed snapshot and refuses any difference before the
+supervisor is paused, the backend is stopped or the console starts. The page then
+re-reads the installation and asks for confirmation again instead of running something
+the owner never saw. The console and post-check use only values from the confirmed
+snapshot (distribution, commands, Node.js path and exact executable/real path), and
+settings saves and supervisor operations are serialized with the run.
 
 Per-line **Copy**, **Copy all** and the rollback line use the clipboard API with a
 selection-based fallback; each copied line is announced through an `aria-live` region.
@@ -231,9 +272,20 @@ script the owner can read in the window; going back is one copied install line.
   manager-specific install line, root escalation for an unwritable prefix,
   stop/install/start order, console availability per backend and scope.
 - `tests/supervisor.test.ts` — pause suppresses recovery, health checks and the
-  keepalive re-arm; resume brings the backend back.
-- `tests/inspect.test.ts`, `tests/managed.test.ts`, `tests/dsh-locate.test.ts`,
-  `tests/r09.test.ts` — read-only inspection, unit discovery, provenance.
+  keepalive re-arm; resume brings the backend back; a changed backend identity is
+  refused before any pause or signal.
+- `tests/update-target.test.ts` — immutable full-target snapshot, per-field stale
+  rejection (including distro/backend/unit/launch parameters), forged list refusal,
+  settings-race serialization, one stable run and lock release.
+- `tests/p1-3-stop.test.ts`, `tests/p1-3-signal-script.test.ts`,
+  `tests/gateway-outcomes.test.ts` — fail-closed stop: probe timeout/unknown,
+  signal error, KILL survival, PID reuse, foreign process no-signal, matching-record
+  cleanup, guarded signal script executed against a disposable process, and gateway
+  exit-code mapping; the unavoidable `/proc` check-to-kill window is documented.
+- `tests/inspect.test.ts`, `tests/inspect-script.test.ts`, `tests/managed.test.ts`,
+  `tests/dsh-locate.test.ts`, `tests/r09.test.ts` — read-only inspection, packaged
+  manager/prefix/containment discovery (npm, pnpm, multiple prefixes, spaces), unit
+  discovery, provenance.
 
 A real update of the owner's WSL installation is still an owner step: these tests
 cover the script, the decisions and the window. The Windows console itself is only

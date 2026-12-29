@@ -34,6 +34,7 @@ const copyRollbackButton = document.getElementById('copy-rollback');
 let rollbackCommand = '';
 
 let commands = [];
+let confirmationId = '';
 let copyStatusTimer = null;
 
 /** Copies text without relying on a secure context or a permission prompt. */
@@ -93,6 +94,7 @@ function renderCommand(command, index) {
 }
 
 function render(probe) {
+  confirmationId = typeof probe.confirmationId === 'string' ? probe.confirmationId : '';
   installedEl.textContent = probe.installed ?? 'unknown';
   targetEl.textContent = probe.target ?? 'unknown';
   distroEl.textContent = probe.distro;
@@ -155,9 +157,9 @@ async function runInConsole() {
   statusEl.textContent = 'A console window is running the commands. Press Enter in that window when it finishes.';
   announce('');
   try {
-    // Hand back the exact list this window is showing: the main process refuses
-    // to run a list that no longer matches what was rendered.
-    const result = await bridge.run([...commands]);
+    // Hand back the rendered snapshot id and exact list this window is showing:
+    // the main process refuses a target or list that changed since rendering.
+    const result = await bridge.run({ confirmationId, commands: [...commands] });
     renderResult(result);
     statusEl.dataset.state = result.success ? 'installed' : 'pending';
     statusEl.textContent = result.success

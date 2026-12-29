@@ -72,7 +72,7 @@ class CrashWsl extends FakeWsl {
   }
 
   override async probeProcess(_distro: string, pid: number) {
-    if (!this.alive.has(pid)) return null;
+    if (!this.alive.has(pid)) return { status: 'gone' as const };
     const probe = backendProbe({
       cmdline: `/usr/bin/node /usr/local/bin/dsh web --host 127.0.0.1 --port ${this.lastPort()} --no-open`,
     });
@@ -85,7 +85,7 @@ class CrashWsl extends FakeWsl {
         this.deliveredExits.get(pid)?.exit({ code: this.crashCode ?? 1, signal: null });
       });
     }
-    return probe;
+    return { status: 'present' as const, probe };
   }
 
   private lastPort(): number {

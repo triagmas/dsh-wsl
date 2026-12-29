@@ -16,16 +16,12 @@ import {
   summarizePreviousSession,
 } from './core/diagnostics.js';
 import { createLatestVersionService } from './backend/github-versions.js';
-import { describeInstallScope, type DshInstallation, type SharedDshReport } from './core/dsh-locate.js';
-import { buildManualUpdatePlan, type ManualUpdatePlan } from './core/manual-update.js';
-import {
-  asCommandList,
-  buildUpdateLogPath,
-  buildUpdateResult,
-  buildUpdateScript,
-  planRunsInConsole,
-  sameCommands,
-} from './core/update-console.js';
+import { describeInstallScope, type SharedDshReport } from './core/dsh-locate.js';
+import { buildManualUpdatePlan } from './core/manual-update.js';
+import { buildUpdateLogPath, buildUpdateScript, planRunsInConsole } from './core/update-console.js';
+import { buildUpdateTargetSnapshot, updatedVersionFromReport } from './core/update-target.js';
+import type { UpdateProbeData, UpdateTargetSnapshot } from './core/update-target.js';
+import { UpdateSession } from './core/update-session.js';
 import { runInConsole } from './wsl/console.js';
 import { APP_DISPLAY_NAME, APP_ID, PROFILE_DIRECTORY } from './core/branding.js';
 import { createLogger } from './core/logger.js';
@@ -47,7 +43,6 @@ import type {
   ConfigPatch,
   ShellStatus,
   UpdateProbe,
-  UpdateRunResult,
   VersionSnapshot,
 } from '../shared/types.js';
 
@@ -252,18 +247,24 @@ async function bootstrap(): Promise<void> {
    * launch path. It is deliberately not cached: after the owner runs the manual
    * command, a cached report would keep claiming the old version until the app
    * restarts.
+   *
+   * `overrides` pins the exact distribution, executable and Node runtime for the
+   * post-update check: a `dsh` found elsewhere on PATH must not be mistaken for
+   * the one this run replaced.
    */
-  async function inspectInstallation(): Promise<SharedDshReport | null> {
+  async function inspectInstallation(
+    overrides: { distro?: string; dshPath?: string | null; nodePath?: string | null } = {},
+  ): Promise<SharedDshReport | null> {
     const runtime = supervisor.resolvedRuntime();
     const status = supervisor.getStatus();
-    const dshPath = runtime?.dshPath ?? status.dshPath;
+    const dshPath = overrides.dshPath !== undefined ? overrides.dshPath : runtime?.dshPath ?? status.dshPath;
     if (dshPath === null) return null;
     try {
       return await wsl.inspectSharedDsh({
-        distro: config.distro,
+        distro: overrides.distro ?? config.distro,
         appRoot: config.runtimeRoot,
         dshPath,
-        nodePath: runtime?.nodePath ?? null,
+        nodePath: overrides.nodePath !== undefined ? overrides.nodePath : runtime?.nodePath ?? null,
         ownPid: supervisor.ownedPid(),
       });
     } catch (error) {
@@ -273,14 +274,16 @@ async function bootstrap(): Promise<void> {
   }
 
   /**
-   * What the update window shows.
+   * Capture the complete immutable target the update window presents.
    *
-   * DSH WSL does not update anything: it reports the installed and the published
-   * version and the exact commands the owner runs. The backend kind decides
-   * whether those commands include stopping and starting a unit, and only a
-   * read-only probe supplies the unit name.
+   * Everything the console run depends on is frozen here: the installation and
+   * its package-manager provenance, the published target, the install command
+   * list, the backend process identity and the launch parameters. The probe
+   * carries the SHA-256 of this snapshot as its confirmation id.
    */
-  async function updatePlan(force = false): Promise<{ probe: UpdateProbe; plan: ManualUpdatePlan; installation: DshInstallation | null }> {
+  async function captureUpdateTarget(
+    force = false,
+  ): Promise<{ snapshot: UpdateTargetSnapshot; probe: UpdateProbeData }> {
     // "Check again" is an explicit request, so it must not wait out the 18-hour
     // cache: the owner pressed it because they expect a version published since
     // the last lookup to appear.
@@ -291,113 +294,54 @@ async function bootstrap(): Promise<void> {
     const installation = report?.installation ?? null;
     const target = versions.snapshot().latest?.version ?? null;
 
-    let backend: 'owned' | 'attached' | 'none' = 'none';
+    const kind: 'owned' | 'attached' | 'none' = status.ownedServer
+      ? 'owned'
+      : status.externalBackend
+        ? 'attached'
+        : 'none';
     let unit: { scope: 'system' | 'user'; name: string } | null = null;
-    if (status.ownedServer) {
-      backend = 'owned';
-    } else if (status.externalBackend) {
-      backend = 'attached';
+    if (kind === 'attached') {
       const managed = await supervisor.discoverAttachedUnit();
       if (managed !== null && managed.scope !== 'none' && managed.unit !== null) {
         unit = { scope: managed.scope, name: managed.unit };
       }
     }
-
+    const identity = supervisor.backendIdentity();
     const plan = buildManualUpdatePlan({
       installation,
       target,
       targetError: versions.snapshot().error,
-      backend,
+      backend: kind,
       unit,
     });
-    return {
-      plan,
+    const snapshot = buildUpdateTargetSnapshot({
+      distro: config.distro,
+      config,
       installation,
-      probe: {
-        installed: plan.installed,
-        target,
-        distro: config.distro,
-        dshPath: installation?.path ?? runtime?.dshPath ?? status.dshPath,
-        installManager: installation?.manager ?? 'unknown',
-        installScope: installation === null ? 'unknown' : describeInstallScope(installation.prefix),
-        commands: plan.commands,
-        description: plan.description,
-        state: plan.state,
-        runAvailable: planRunsInConsole(plan),
+      target,
+      plan,
+      backend: {
+        kind,
+        pid: identity.kind === kind ? identity.pid : null,
+        startTime: identity.kind === kind ? identity.startTime : null,
+        port: identity.port,
+        unit,
       },
+      nodePath: runtime?.nodePath ?? null,
+    });
+    const probe: UpdateProbeData = {
+      installed: plan.installed,
+      target,
+      distro: config.distro,
+      dshPath: installation?.path ?? runtime?.dshPath ?? status.dshPath,
+      installManager: installation?.manager ?? 'unknown',
+      installScope: installation === null ? 'unknown' : describeInstallScope(installation.prefix),
+      commands: [...plan.commands],
+      description: plan.description,
+      state: plan.state,
+      runAvailable: planRunsInConsole(plan),
     };
-  }
-
-  async function updateProbe(force = false): Promise<UpdateProbe> {
-    return (await updatePlan(force)).probe;
-  }
-
-  let consoleUpdateRunning = false;
-
-  /**
-   * Run the plan's commands in one visible WSL console and report what changed.
-   *
-   * The supervisor is paused for the duration: left running, it would see the
-   * unit stop as a lost backend and start its own from the files npm is
-   * replacing (the beta.6 EADDRINUSE bug). The pause starts inside the same
-   * `try` as the console, so the resume runs even when suspending itself throws.
-   *
-   * `expected` is the list the window rendered. The plan is rebuilt here to get
-   * the current installation and node runtime, but a list that no longer matches
-   * what the owner saw is refused: the window re-reads instead of running
-   * something else behind their back.
-   */
-  async function runConsoleUpdate(expected: unknown): Promise<UpdateRunResult> {
-    if (consoleUpdateRunning) throw new Error('A console update is already running.');
-    consoleUpdateRunning = true;
-    try {
-      const shown = asCommandList(expected);
-      if (shown === null) throw new Error('the window did not send a usable command list');
-      const before = await updatePlan(false);
-      if (!planRunsInConsole(before.plan)) throw new Error('these commands cannot run in one console');
-      if (!sameCommands(shown, before.plan.commands)) {
-        throw new Error('the update window is out of date; check it again');
-      }
-      const logPath = buildUpdateLogPath(new Date().toISOString().replace(/[:.]/g, '-'));
-      const script =
-        logPath === null
-          ? null
-          : buildUpdateScript(before.plan.commands, logPath, {
-              // `wsl.exe --exec` starts no login shell, so the Node.js that runs
-              // npm has to be put on PATH explicitly.
-              nodePath: supervisor.resolvedRuntime()?.nodePath ?? null,
-            });
-      if (logPath === null || script === null) throw new Error('the update script could not be built');
-      log.info(`console update: ${before.plan.commands.length} command(s), log ${logPath}`);
-      let code: number | null = null;
-      try {
-        await supervisor.suspendForUpdate();
-        ({ code } = await runInConsole({ distro: config.distro, script }));
-      } finally {
-        // A failure here must not hide the console outcome, but it must be logged:
-        // the pause flag is what keeps recovery away from the backend.
-        await supervisor.resumeAfterUpdate().catch((error: unknown) => {
-          log.error(`the supervisor did not resume after the console update: ${describeError(error)}`);
-        });
-      }
-      const after = await updatePlan(true);
-      const result = buildUpdateResult({
-        code,
-        logPath,
-        before: before.probe.installed,
-        after: after.probe.installed,
-        target: after.probe.target,
-        installation: after.installation ?? before.installation,
-        // Only the supervisor knows whether the backend is actually back.
-        backend: supervisor.getStatus().state,
-      });
-      log.info(
-        `console update finished: code=${code ?? 'null'} success=${result.success} installed=${result.installed ?? 'unknown'} backend=${supervisor.getStatus().state}`,
-      );
-      return result;
-    } finally {
-      consoleUpdateRunning = false;
-    }
+    return { snapshot, probe };
   }
 
   const supervisor: Supervisor = new Supervisor({
@@ -424,6 +368,38 @@ async function bootstrap(): Promise<void> {
       onStatusChange(status);
     },
   });
+
+  const updateSession = new UpdateSession({
+    capture: captureUpdateTarget,
+    prepareRun: (snapshot) => {
+      const logPath = buildUpdateLogPath(new Date().toISOString().replace(/[:.]/g, '-'));
+      if (logPath === null) return null;
+      const script = buildUpdateScript(snapshot.commands, logPath, {
+        // `wsl.exe --exec` starts no login shell, so the Node.js that runs npm
+        // has to be put on PATH explicitly.
+        nodePath: snapshot.launch.nodePath,
+      });
+      return script === null ? null : { script, logPath };
+    },
+    suspend: (snapshot) => supervisor.suspendForUpdate(snapshot.backend),
+    resume: () => supervisor.resumeAfterUpdate(),
+    runConsole: (snapshot, script) => runInConsole({ distro: snapshot.distro, script }),
+    inspectAfter: async (snapshot) => {
+      const report = await inspectInstallation({
+        distro: snapshot.distro,
+        dshPath: snapshot.dshPath,
+        nodePath: snapshot.launch.nodePath,
+      });
+      return report === null ? null : updatedVersionFromReport(snapshot, report);
+    },
+    // Only the supervisor knows whether the backend is actually back.
+    backendState: () => supervisor.getStatus().state,
+    log: (message) => log.info(message),
+  });
+
+  async function updateProbe(force = false): Promise<UpdateProbe> {
+    return await updateSession.probe(force);
+  }
 
   const onStatusChange = (status: ShellStatus): void => {
     switch (status.state) {
@@ -538,8 +514,12 @@ async function bootstrap(): Promise<void> {
         },
         restart: () => {
           const state = supervisor.getStatus().state;
-          if (state === 'ERROR') void supervisor.retry().catch(() => undefined);
-          else void supervisor.restart().catch(() => undefined);
+          void updateSession
+            .withSupervisorOp(async () => {
+              if (state === 'ERROR') await supervisor.retry();
+              else await supervisor.restart();
+            })
+            .catch(() => undefined);
         },
         settings: () => windows.openSettings(),
         quit,
@@ -598,7 +578,7 @@ async function bootstrap(): Promise<void> {
   guard('update:recheck', async () => await updateProbe(true));
   // The one channel that runs anything: the same commands the window shows, in
   // a visible console, and nothing else.
-  guard('update:run', async (_event, expected: unknown) => await runConsoleUpdate(expected));
+  guard('update:run', async (_event, request: unknown) => await updateSession.run(request));
   guard('update:close', () => {
     windows.closeUpdateConfirm();
   });
@@ -608,12 +588,12 @@ async function bootstrap(): Promise<void> {
   });
 
   guard('shell:retry', async () => {
-    await supervisor.retry().catch(() => undefined);
+    await updateSession.withSupervisorOp(() => supervisor.retry().catch(() => undefined));
   });
 
   guard('shell:authorize-external', async (_event, tokenUrl: unknown) => {
     if (typeof tokenUrl !== 'string' || tokenUrl.length > 2048) throw new Error('invalid-token-url');
-    await supervisor.authorizeExternal(tokenUrl);
+    await updateSession.withSupervisorOp(() => supervisor.authorizeExternal(tokenUrl));
   });
 
   guard('shell:open-logs', async () => {
@@ -650,6 +630,15 @@ async function bootstrap(): Promise<void> {
   });
 
   async function saveConfig(rawPatch: unknown): Promise<{
+    ok: boolean;
+    errors: string[];
+    restartRequired: boolean;
+    config: AppConfig;
+  }> {
+    return await updateSession.withSettings(() => applySettingsPatch(rawPatch));
+  }
+
+  async function applySettingsPatch(rawPatch: unknown): Promise<{
     ok: boolean;
     errors: string[];
     restartRequired: boolean;

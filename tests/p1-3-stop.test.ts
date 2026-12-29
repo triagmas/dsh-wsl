@@ -1,0 +1,207 @@
+/**
+ * R1 / P1-3: stopping an owned backend is fail-closed.
+ *
+ * A probe timeout, an ambiguous probe, a failed signal or a KILL the process
+ * ignored must never be treated as "gone": the record and the live process stay
+ * in place, nothing is signalled by guesswork and no replacement backend is
+ * started on top of a still-running one.
+ */
+import { describe, expect, it } from 'vitest';
+import { ShellError, Supervisor } from '../src/main/core/supervisor.js';
+import { createMemoryRegistry } from '../src/main/core/registry.js';
+import type { OwnedServerRecord } from '../src/main/core/ownership.js';
+import { BACKEND_PID, BACKEND_START_TIME, createHarness, backendProbe, lastStatus } from './helpers.js';
+
+const record: OwnedServerRecord = {
+  presetId: 'deepseek-harness',
+  distro: 'Ubuntu',
+  port: 3080,
+  pid: BACKEND_PID,
+  startTime: BACKEND_START_TIME,
+  workspace: '~',
+  startedAt: '2026-01-01T00:00:00.000Z',
+  appVersion: '0.0.0-test',
+};
+
+describe('P1-3 fail-closed stop', () => {
+  it('preserves ownership and signals nothing when the stop probe times out', async () => {
+    let failing = false;
+    const registry = createMemoryRegistry();
+    const harness = createHarness({
+      registry,
+      wsl: {
+        probe: () => {
+          if (failing) throw new ShellError('unexpected', 'A WSL command timed out.', 'See the log for details.');
+          return backendProbe();
+        },
+      },
+    });
+    const supervisor = new Supervisor(harness.deps);
+    await supervisor.start();
+    failing = true;
+
+    await expect(supervisor.restart()).resolves.toBeUndefined();
+
+    expect(supervisor.state).toBe('ERROR');
+    expect(registry.read()).not.toBeNull();
+    expect(registry.read()?.pid).toBe(BACKEND_PID);
+    expect(harness.wsl.signals).toHaveLength(0);
+    expect(harness.wsl.starts).toHaveLength(1);
+    const status = lastStatus(harness.statuses);
+    expect(status.state).toBe('ERROR');
+    expect(`${status.message} ${status.detail ?? ''}`).toMatch(/could not be (checked|stopped safely)/i);
+  });
+
+  it('keeps the record and does not throw from shutdown when the stop probe is unavailable', async () => {
+    let failing = false;
+    const registry = createMemoryRegistry();
+    const harness = createHarness({
+      registry,
+      wsl: {
+        probe: () => {
+          if (failing) throw new ShellError('unexpected', 'A WSL command timed out.', 'See the log for details.');
+          return backendProbe();
+        },
+      },
+    });
+    const supervisor = new Supervisor(harness.deps);
+    await supervisor.start();
+    failing = true;
+
+    await expect(supervisor.shutdown()).resolves.toBeUndefined();
+
+    expect(registry.read()).toEqual(expect.objectContaining({ pid: BACKEND_PID, startTime: BACKEND_START_TIME }));
+    expect(harness.wsl.signals).toHaveLength(0);
+    expect(harness.wsl.starts).toHaveLength(1);
+  });
+
+  it('preserves the record and does not replace a backend when the TERM signal fails', async () => {
+    const registry = createMemoryRegistry();
+    const harness = createHarness({
+      registry,
+      wsl: { probe: () => backendProbe() },
+    });
+    harness.wsl.signalHook = () => {
+      throw new Error('wsl.exe could not deliver the signal');
+    };
+    const supervisor = new Supervisor(harness.deps);
+    await supervisor.start();
+
+    await expect(supervisor.restart()).resolves.toBeUndefined();
+
+    expect(supervisor.state).toBe('ERROR');
+    expect(registry.read()).not.toBeNull();
+    expect(registry.read()?.pid).toBe(BACKEND_PID);
+    expect(harness.wsl.signals.map((s) => s.signal)).toEqual(['TERM']);
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(lastStatus(harness.statuses).detail ?? '').toMatch(/could not be stopped safely/i);
+  });
+
+  it('preserves the record and reports failure when SIGKILL does not remove the process', async () => {
+    const registry = createMemoryRegistry();
+    const harness = createHarness({
+      registry,
+      wsl: { probe: () => backendProbe() },
+    });
+    harness.deps.stopGraceMs = 5;
+    const supervisor = new Supervisor(harness.deps);
+    await supervisor.start();
+
+    await expect(supervisor.restart()).resolves.toBeUndefined();
+
+    expect(supervisor.state).toBe('ERROR');
+    expect(registry.read()).not.toBeNull();
+    expect(registry.read()?.pid).toBe(BACKEND_PID);
+    // TERM was delivered, then KILL; no replacement backend was spawned.
+    expect(harness.wsl.signals.map((s) => s.signal)).toEqual(['TERM', 'KILL']);
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(lastStatus(harness.statuses).detail ?? '').toMatch(/could not be stopped safely/i);
+  });
+
+  it('never escalates to SIGKILL when the PID start time no longer matches', async () => {
+    const registry = createMemoryRegistry();
+    let recycled = false;
+    const harness = createHarness({
+      registry,
+      wsl: { probe: () => backendProbe({ startTime: recycled ? '1' : BACKEND_START_TIME }) },
+    });
+    harness.deps.stopGraceMs = 20;
+    const supervisor = new Supervisor(harness.deps);
+    await supervisor.start();
+    recycled = true;
+
+    await supervisor.restart();
+
+    // A recycled PID is gone as a proof target and must never be signalled.
+    expect(harness.wsl.signals).toHaveLength(0);
+    // With the proof dropped, a new backend may start and records its own proof.
+    expect(harness.wsl.starts).toHaveLength(2);
+    expect(registry.read()?.startTime).toBe('1');
+  });
+
+  it('never signals a foreign process and clears only the matching record', async () => {
+    const registry = createMemoryRegistry();
+    let foreign = false;
+    const harness = createHarness({
+      registry,
+      wsl: {
+        probe: () => {
+          if (foreign) {
+            return { startTime: BACKEND_START_TIME, cmdline: '/usr/bin/python3 -m http.server 3080', argv: ['/usr/bin/python3', '-m', 'http.server', '3080'] };
+          }
+          return backendProbe();
+        },
+      },
+    });
+    const supervisor = new Supervisor(harness.deps);
+    await supervisor.start();
+    foreign = true;
+
+    await supervisor.shutdown();
+
+    expect(harness.wsl.signals).toHaveLength(0);
+    expect(registry.read()).toBeNull();
+  });
+
+  it('clears only the registry record that names the stopped pid', async () => {
+    const registry = createMemoryRegistry();
+    const harness = createHarness({ registry });
+    const supervisor = new Supervisor(harness.deps);
+    await supervisor.start();
+
+    // A different record was written meanwhile: stopping our pid must not erase it.
+    const other = { ...record, pid: 9999, startTime: '123456' };
+    registry.write(other);
+    await supervisor.shutdown();
+
+    expect(registry.read()).toEqual(other);
+  });
+
+  it('recovery with an ambiguous stop goes terminal without starting a replacement', async () => {
+    let probeMode: 'alive' | 'throw' = 'alive';
+    const registry = createMemoryRegistry(record);
+    const harness = createHarness({
+      registry,
+      portState: 'occupied',
+      wsl: {
+        probe: () => {
+          if (probeMode === 'throw') throw new ShellError('unexpected', 'A WSL command timed out.', 'See the log for details.');
+          return backendProbe();
+        },
+      },
+    });
+    const supervisor = new Supervisor(harness.deps);
+    await supervisor.start();
+    probeMode = 'throw';
+
+    // The recorded backend was already live; recovery is triggered by health loss.
+    await (supervisor as unknown as { handleLoss(reason: string): Promise<void> }).handleLoss('health-check-failed');
+
+    expect(supervisor.state).toBe('ERROR');
+    expect(registry.read()).not.toBeNull();
+    expect(harness.wsl.starts).toHaveLength(0);
+    expect(harness.wsl.signals).toHaveLength(0);
+    const status = lastStatus(harness.statuses);
+    expect(`${status.message} ${status.detail ?? ''}`).toMatch(/could not be checked/i);
+  });
+});

@@ -28,7 +28,7 @@ const base: Record<string, string> = {
   link: 'yes',
   source: 'login-shell',
   version: '0.2.1-rc.5',
-  npm: '/usr/bin/npm',
+  managerbin: '/usr/bin/npm',
   manager: 'npm',
   prefix: PREFIX,
   package: PKG,
@@ -52,7 +52,7 @@ describe('provenance report parsing', () => {
       prefix: PREFIX,
       packageDir: PKG,
       writable: true,
-      npmPath: '/usr/bin/npm',
+      managerPath: '/usr/bin/npm',
       source: 'login-shell',
       foreignProcesses: 0,
       foreignPids: [],
@@ -135,8 +135,13 @@ describe('login shell fields (issue #17 review B3)', () => {
     expect(parsed.installation?.loginShellRealPath).toBe(`${PKG}/bin/dsh.js`);
     expect(parsed.installation?.loginShellVersion).toBe('0.2.1-rc.5');
     // A value the app cannot trust is dropped instead of becoming a path.
+    const spaced = parseSharedDshReport(
+      report({ ...base, loginreal: '/home/dev/with space/dsh', loginversion: '0.2.1-rc.5' }),
+    );
+    expect(spaced.installation?.loginShellRealPath).toBe('/home/dev/with space/dsh');
+    expect(spaced.installation?.loginShellVersion).toBe('0.2.1-rc.5');
     const broken = parseSharedDshReport(
-      report({ ...base, loginreal: '/home/dev/with space/dsh', loginversion: 'nonsense version' }),
+      report({ ...base, loginreal: '/home/dev/$(id)/dsh', loginversion: 'nonsense version' }),
     );
     expect(broken.installation?.loginShellRealPath).toBeNull();
     expect(broken.installation?.loginShellVersion).toBeNull();
