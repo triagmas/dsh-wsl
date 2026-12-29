@@ -78,12 +78,17 @@ const MANAGER_HELPERS = [
   'case "$p" in /*) ;; *) return 1 ;; esac',
   '[ -n "$npm_bin" ] || npm_bin="$c"',
   'preal="$(cd "$p" 2>/dev/null && pwd -P)" || preal="$p"',
-  'for layout in lib/node_modules node_modules; do',
-  `cand="$preal/$layout/${DSH_PACKAGE}"`,
-  '[ -d "$cand" ] || continue',
+  // Prove the exact target of `"$c" install -g --prefix "$p"`: POSIX npm
+  // reports its global root for those parameters as `$p/lib/node_modules`.
+  // Anything else (including the old `$p/node_modules` guess) is ambiguous.
+  'root="$("$c" root -g --prefix "$p" 2>/dev/null | tr -d "\\r" | tail -n 1)"',
+  'case "$root" in /*) ;; *) return 1 ;; esac',
+  'rootreal="$(cd "$root" 2>/dev/null && pwd -P)" || rootreal="$root"',
+  '[ "$rootreal" = "$preal/lib/node_modules" ] || return 1',
+  `cand="$preal/lib/node_modules/${DSH_PACKAGE}"`,
+  '[ -d "$cand" ] || return 1',
   'creal="$(cd "$cand" 2>/dev/null && pwd -P)" || creal="$cand"',
   'case "$real" in "$creal"/*) manager="npm"; prefix="$preal"; pkg="$creal"; managerbin="$c"; return 0 ;; esac',
-  'done',
   'return 1',
   '}',
   'scan_npm() {',
@@ -104,6 +109,16 @@ const MANAGER_HELPERS = [
   'case "$p" in /*) ;; *) return 1 ;; esac',
   '[ -n "$pnpm_bin" ] || pnpm_bin="$c"',
   'proot="$(cd "$p" 2>/dev/null && pwd -P)" || proot="$p"',
+  // The install line passes `--global-dir <G>`. The exact same command must
+  // resolve that directive back to the reported root; an empty or different
+  // answer is ambiguous and is never attributed to pnpm.
+  'case "$proot" in */node_modules) ;; *) return 1 ;; esac',
+  'gdir="$(printf "%s" "$proot" | sed -n "s|^\\(/.*\\)/[0-9][0-9]*/node_modules$|\\1|p")"',
+  '[ -n "$gdir" ] || return 1',
+  'check="$("$c" --config.global-dir="$gdir" root -g 2>/dev/null | tr -d "\\r" | tail -n 1)"',
+  'case "$check" in /*) ;; *) return 1 ;; esac',
+  'checkreal="$(cd "$check" 2>/dev/null && pwd -P)" || checkreal="$check"',
+  '[ "$checkreal" = "$proot" ] || return 1',
   `cand="$proot/${DSH_PACKAGE}"`,
   '[ -d "$cand" ] || return 1',
   'creal="$(cd "$cand" 2>/dev/null && pwd -P)" || creal="$cand"',
@@ -132,9 +147,13 @@ const MANAGER_HELPERS = [
  * Exit code 64 means a malformed argument, never a partial mutation.
  *
  * The manager is attributed only when the resolved executable lives inside the
- * package directory under the prefix that manager reports (or a known fallback
- * global prefix for npm, issue #55). The reporting manager binary, prefix and
- * package directory are printed together so the plan can name all three.
+ * canonical package directory for the exact manager binary and prefix the
+ * install command will use: `npm root -g --prefix <prefix>` must prove
+ * `<prefix>/lib/node_modules` for npm, and pnpm's own global root must match
+ * the derived `--global-dir`. A known fallback global prefix for npm (issue #55)
+ * is accepted only after the same proof for that candidate. The reporting
+ * manager binary, prefix and package directory are printed together so the plan
+ * can check exact containment before naming a command.
  */
 export const INSPECT_SCRIPT = [
   'set -u',
@@ -201,20 +220,22 @@ export const INSPECT_SCRIPT = [
   'for cand_prefix in "$HOME/.local" "/usr/local" "$HOME/.npm-global" "/usr"; do',
   '[ -d "$cand_prefix" ] || continue',
   'preal="$(cd "$cand_prefix" 2>/dev/null && pwd -P)" || preal="$cand_prefix"',
-  'for layout in lib/node_modules node_modules; do',
-  `cand="$preal/$layout/${DSH_PACKAGE}"`,
+  // Issue #55 fallback: only a target the exact npm binary proves for the
+  // candidate prefix (canonical `<prefix>/lib/node_modules`) is accepted.
+  'root="$("$npm_bin" root -g --prefix "$cand_prefix" 2>/dev/null | tr -d "\\r" | tail -n 1)"',
+  'case "$root" in /*) ;; *) continue ;; esac',
+  'rootreal="$(cd "$root" 2>/dev/null && pwd -P)" || rootreal="$root"',
+  '[ "$rootreal" = "$preal/lib/node_modules" ] || continue',
+  `cand="$preal/lib/node_modules/${DSH_PACKAGE}"`,
   '[ -d "$cand" ] || continue',
   'creal="$(cd "$cand" 2>/dev/null && pwd -P)" || creal="$cand"',
-  'case "$real" in "$creal"/*) manager="npm"; prefix="$preal"; pkg="$creal"; managerbin="$npm_bin"; break 2 ;; esac',
-  'done',
+  'case "$real" in "$creal"/*) manager="npm"; prefix="$preal"; pkg="$creal"; managerbin="$npm_bin"; break ;; esac',
   'done',
   'fi',
   'writable=no',
   'if [ "$manager" = "npm" ] && [ -n "$prefix" ] && [ -w "$prefix" ]; then',
   'writable=yes',
-  'for layout in lib/node_modules node_modules; do',
-  'if [ -d "$prefix/$layout" ] && [ ! -w "$prefix/$layout" ]; then writable=no; fi',
-  'done',
+  'if [ -d "$prefix/lib/node_modules" ] && [ ! -w "$prefix/lib/node_modules" ]; then writable=no; fi',
   'fi',
   'if [ "$manager" = "pnpm" ] && [ -n "$prefix" ] && [ -w "$prefix" ] && [ -w "${prefix%/*}" ]; then writable=yes; fi',
   '[ -n "$prefix" ] || prefix="-"',

@@ -204,4 +204,116 @@ describe('P1-3 fail-closed stop', () => {
     const status = lastStatus(harness.statuses);
     expect(`${status.message} ${status.detail ?? ''}`).toMatch(/could not be checked/i);
   });
+
+  it('preserves a persisted fallback record and starts nothing when cold boot cannot probe it', async () => {
+    const fallback = { ...record, port: 3081, pid: 9001, startTime: '777' };
+    const registry = createMemoryRegistry(fallback);
+    const harness = createHarness({
+      registry,
+      portState: 'free',
+      wsl: {
+        probe: () => {
+          throw new ShellError('unexpected', 'A WSL command timed out.', 'See the log for details.');
+        },
+      },
+    });
+    const supervisor = new Supervisor(harness.deps);
+
+    await expect(supervisor.start()).rejects.toThrow(/could not be (checked|stopped safely)|not replaced/i);
+
+    expect(supervisor.state).toBe('ERROR');
+    expect(harness.wsl.starts).toHaveLength(0);
+    expect(harness.wsl.signals).toHaveLength(0);
+    expect(registry.read()).toEqual(fallback);
+
+    // Retry repeats the same fail-closed decision instead of replacing the proof.
+    await expect(supervisor.retry()).rejects.toThrow(/could not be (checked|stopped safely)|not replaced/i);
+    expect(supervisor.state).toBe('ERROR');
+    expect(harness.wsl.starts).toHaveLength(0);
+    expect(harness.wsl.signals).toHaveLength(0);
+    expect(registry.read()).toEqual(fallback);
+  });
+
+  it('fails closed for a persisted owned record on any port and configured port', async () => {
+    const cases: { recordPort: number; configPort: number }[] = [
+      { recordPort: 3080, configPort: 3080 },
+      { recordPort: 3081, configPort: 3080 },
+      { recordPort: 3084, configPort: 3080 },
+      { recordPort: 3081, configPort: 3090 },
+    ];
+    for (const testCase of cases) {
+      const persisted = { ...record, port: testCase.recordPort, pid: 9001, startTime: '777' };
+      const registry = createMemoryRegistry(persisted);
+      const harness = createHarness({
+        registry,
+        config: { port: testCase.configPort },
+        portState: 'free',
+        wsl: {
+          probe: () => {
+            throw new ShellError('unexpected', 'A WSL command timed out.', 'See the log for details.');
+          },
+        },
+      });
+      const supervisor = new Supervisor(harness.deps);
+
+      await expect(supervisor.start(), JSON.stringify(testCase)).rejects.toThrow(/could not be (checked|stopped safely)|not replaced/i);
+      expect(supervisor.state, JSON.stringify(testCase)).toBe('ERROR');
+      expect(harness.wsl.starts, JSON.stringify(testCase)).toHaveLength(0);
+      expect(harness.wsl.signals, JSON.stringify(testCase)).toHaveLength(0);
+      expect(registry.read(), JSON.stringify(testCase)).toEqual(persisted);
+    }
+  });
+
+  it('does not replace a missing recorded start time with a later present probe', async () => {
+    let probes = 0;
+    const harness = createHarness({
+      wsl: {
+        probe: () => {
+          probes += 1;
+          if (probes === 1) {
+            // The launch verification sees a non-owned command line and fails
+            // before the start time can be recorded (half-start state).
+            return backendProbe({
+              cmdline: '/usr/bin/python3 -m http.server 3080',
+              argv: ['/usr/bin/python3', '-m', 'http.server', '3080'],
+            });
+          }
+          return backendProbe();
+        },
+      },
+    });
+    const supervisor = new Supervisor(harness.deps);
+
+    await expect(supervisor.start()).rejects.toThrow(/could not be (checked|stopped safely)|left running/i);
+
+    expect(supervisor.state).toBe('ERROR');
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(harness.wsl.signals).toHaveLength(0);
+    // The launcher handle is kept; no TERM/KILL was derived from the later probe.
+    expect(harness.wsl.servers[0]?.stopCalls).toBe(0);
+
+    // Retry fails closed as well: no signal and no replacement backend.
+    await expect(supervisor.retry()).rejects.toThrow(/could not be (checked|stopped safely)|left running/i);
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(harness.wsl.signals).toHaveLength(0);
+  });
+
+  it('does not treat a launcher stop without a verified pid as completed cleanup', async () => {
+    const harness = createHarness({ wsl: { pid: null } });
+    const supervisor = new Supervisor(harness.deps);
+
+    await expect(supervisor.start()).rejects.toThrow(/could not be (checked|stopped safely)|process id/i);
+
+    expect(supervisor.state).toBe('ERROR');
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(harness.wsl.signals).toHaveLength(0);
+    // The handle was asked to stop as a best effort, but that is not proof of
+    // process exit: no cleanup was reported and no replacement was started.
+    expect(harness.wsl.servers[0]?.stopCalls).toBeGreaterThanOrEqual(1);
+
+    await expect(supervisor.retry()).rejects.toThrow(/could not be (checked|stopped safely)|left running/i);
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(harness.wsl.signals).toHaveLength(0);
+  });
+
 });

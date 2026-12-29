@@ -44,7 +44,7 @@ interface Sandbox {
  * `~/.local/lib/node_modules`, while the npm the probe finds reports a *different*
  * global prefix (`~/.local/node`), exactly as after a Node.js reinstall.
  */
-function sandbox(options: { npmPrefix: string; packagePrefix?: string | null; rootPrefix?: string }): Sandbox {
+function sandbox(options: { npmPrefix: string; packagePrefix?: string | null; rootPrefix?: string; npmRootSuffix?: string }): Sandbox {
   const root = mkdtempSync(options.rootPrefix ?? join(tmpdir(), 'dsh-inspect-'));
   roots.push(root);
   const home = join(root, 'home');
@@ -56,9 +56,10 @@ function sandbox(options: { npmPrefix: string; packagePrefix?: string | null; ro
     if (source !== null) symlinkSync(source, join(bin, name));
   }
 
-  // The npm shim only answers `prefix -g`; the real npm is never involved.
+  // The npm shim answers the read-only `prefix -g` and `root -g --prefix`
+  // queries; the real npm is never involved.
   const npm = join(home, '.local', 'bin', 'npm');
-  writeFileSync(npm, `#!/bin/sh\nprintf '%s\\n' '${options.npmPrefix}'\n`);
+  writeFileSync(npm, npmShim(options.npmPrefix, options.npmRootSuffix));
   chmodSync(npm, 0o755);
 
   const dsh = join(home, '.local', 'bin', 'dsh');
@@ -81,6 +82,30 @@ function sandbox(options: { npmPrefix: string; packagePrefix?: string | null; ro
 }
 
 /**
+ * A shell npm shim that answers exactly the read-only queries the inspection
+ * uses. `root -g --prefix P` returns `P/<rootSuffix>`, like POSIX npm does with
+ * the canonical `lib/node_modules` layout unless a test deliberately changes it.
+ */
+function npmShim(prefix: string, rootSuffix = 'lib/node_modules'): string {
+  return [
+    '#!/bin/sh',
+    `prefix='${prefix}'`,
+    'if [ "$1" = "prefix" ]; then printf "%s\\n" "$prefix"; exit 0; fi',
+    'if [ "$1" = "root" ]; then',
+    'shift 2',
+    'p="$prefix"',
+    'while [ $# -gt 0 ]; do',
+    'if [ "$1" = "--prefix" ]; then shift; p="$1"; fi',
+    'shift',
+    'done',
+    `printf "%s/${rootSuffix}\\n" "$p"`,
+    'exit 0',
+    'fi',
+    'exit 1',
+  ].join('\n');
+}
+
+/**
  * Run the probe exactly like the launcher does: `/bin/sh -c <script> <want>
  * <appRoot> <node> <ownPid>`, so the first positional after the script is `$0`.
  */
@@ -99,6 +124,16 @@ function inspect(box: Sandbox, want: string = box.dsh): string {
  */
 function installAt(prefix: string): string {
   const pkg = join(prefix, 'lib', 'node_modules', '@deepseek-ai', 'dsh');
+  mkdirSync(join(pkg, 'lib'), { recursive: true });
+  const entry = join(pkg, 'lib', 'bin.js');
+  writeFileSync(entry, "#!/bin/sh\nprintf 'dsh 0.2.2-rc.3\\n'\n");
+  chmodSync(entry, 0o755);
+  writeFileSync(join(pkg, 'package.json'), '{"name":"@deepseek-ai/dsh","version":"0.2.2-rc.3"}');
+  return entry;
+}
+
+/** Create a package at an arbitrary layout and return its executable entry. */
+function installPackageAt(pkg: string): string {
   mkdirSync(join(pkg, 'lib'), { recursive: true });
   const entry = join(pkg, 'lib', 'bin.js');
   writeFileSync(entry, "#!/bin/sh\nprintf 'dsh 0.2.2-rc.3\\n'\n");
@@ -154,7 +189,7 @@ describe.skipIf(skip)('inspection script prefix detection', () => {
     const entry = installAt(npmPrefix);
     rmSync(box.dsh, { force: true });
     symlinkSync(entry, box.dsh);
-    writeFileSync(join(box.home, '.local', 'bin', 'npm'), `#!/bin/sh\nprintf '%s\\n' '${npmPrefix}'\n`);
+    writeFileSync(join(box.home, '.local', 'bin', 'npm'), npmShim(npmPrefix));
     chmodSync(join(box.home, '.local', 'bin', 'npm'), 0o755);
 
     // `~/.local/lib/node_modules/@deepseek-ai/dsh` points at the very same package,
@@ -185,9 +220,19 @@ describe.skipIf(skip)('inspection script prefix detection', () => {
     writeFileSync(join(pkg, 'package.json'), '{"name":"@deepseek-ai/dsh","version":"0.2.2-rc.3"}');
     symlinkSync(entry, box.dsh);
 
-    // pnpm reports the package root (pnpm root -g); the fake never runs a real pnpm.
+    // pnpm reports the package root for both the bare query and the exact
+    // `--config.global-dir` query the install line uses; the real pnpm is never run.
     const pnpm = join(box.home, '.local', 'bin', 'pnpm');
-    writeFileSync(pnpm, `#!/bin/sh\nif [ "$1" = root ]; then printf '%s\\n' '${root}'; exit 0; fi\nexit 1\n`);
+    const gdir = join(globalDir);
+    writeFileSync(
+      pnpm,
+      [
+        '#!/bin/sh',
+        `if [ "$1" = root ]; then printf '%s\\n' '${root}'; exit 0; fi`,
+        `if [ "$1" = "--config.global-dir=${gdir}" ]; then printf '%s\\n' '${root}'; exit 0; fi`,
+        'exit 1',
+      ].join('\n') + '\n',
+    );
     chmodSync(pnpm, 0o755);
 
     const report = parseSharedDshReport(inspect(box));
@@ -246,13 +291,10 @@ describe.skipIf(skip)('inspection script prefix detection', () => {
 
     // The first npm (home) reports a real prefix with another copy of the
     // package; the second npm (PATH) reports the prefix the executable belongs to.
-    writeFileSync(
-      join(box.home, '.local', 'bin', 'npm'),
-      `#!/bin/sh\nprintf '%s\\n' '${prefixA}'\n`,
-    );
+    writeFileSync(join(box.home, '.local', 'bin', 'npm'), npmShim(prefixA));
     chmodSync(join(box.home, '.local', 'bin', 'npm'), 0o755);
     const secondNpm = join(box.bin, 'npm');
-    writeFileSync(secondNpm, `#!/bin/sh\nprintf '%s\\n' '${prefixB}'\n`);
+    writeFileSync(secondNpm, npmShim(prefixB));
     chmodSync(secondNpm, 0o755);
 
     const report = parseSharedDshReport(inspect(box));
@@ -276,9 +318,135 @@ describe.skipIf(skip)('inspection script prefix detection', () => {
     expect(plan.commands[0]).not.toContain(prefixA);
   });
 
+  it('refuses a package under prefix/node_modules even when npm reports prefix/lib/node_modules as its root', () => {
+    const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'), packagePrefix: null });
+    const prefix = join(box.root, 'noncanonical');
+    const pkg = join(prefix, 'node_modules', '@deepseek-ai', 'dsh');
+    const entry = installPackageAt(pkg);
+    rmSync(box.dsh, { force: true });
+    symlinkSync(entry, box.dsh);
+    writeFileSync(join(box.home, '.local', 'bin', 'npm'), npmShim(prefix));
+    chmodSync(join(box.home, '.local', 'bin', 'npm'), 0o755);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.installation?.manager).toBe('unknown');
+    const plan = buildManualUpdatePlan({
+      installation: report.installation,
+      target: '0.2.3',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+  });
+
+  it('refuses a noncanonical root reported by the exact npm binary', () => {
+    const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'), packagePrefix: null });
+    const prefix = join(box.root, 'odd-root');
+    const pkg = join(prefix, 'node_modules', '@deepseek-ai', 'dsh');
+    const entry = installPackageAt(pkg);
+    rmSync(box.dsh, { force: true });
+    symlinkSync(entry, box.dsh);
+    // This shim claims `root -g --prefix P` is P/node_modules, unlike POSIX npm.
+    writeFileSync(join(box.home, '.local', 'bin', 'npm'), npmShim(prefix, 'node_modules'));
+    chmodSync(join(box.home, '.local', 'bin', 'npm'), 0o755);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.installation?.manager).toBe('unknown');
+    const plan = buildManualUpdatePlan({
+      installation: report.installation,
+      target: '0.2.3',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+  });
+
+  it('refuses to attribute npm when the exact root query does not answer', () => {
+    const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'), packagePrefix: null });
+    const prefix = join(box.root, 'prefix-unproven');
+    const entry = installAt(prefix);
+    rmSync(box.dsh, { force: true });
+    symlinkSync(entry, box.dsh);
+    // Answers `prefix -g` but fails the root query that proves the target.
+    writeFileSync(join(box.home, '.local', 'bin', 'npm'), `#!/bin/sh\nif [ "$1" = prefix ]; then printf '%s\\n' '${prefix}'; exit 0; fi\nexit 1\n`);
+    chmodSync(join(box.home, '.local', 'bin', 'npm'), 0o755);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.installation?.manager).toBe('unknown');
+    const plan = buildManualUpdatePlan({
+      installation: report.installation,
+      target: '0.2.3',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+  });
+
+  it('does not use the issue #55 fallback for a package under prefix/node_modules', () => {
+    const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'), packagePrefix: null });
+    const prefix = join(box.home, '.local');
+    const pkg = join(prefix, 'node_modules', '@deepseek-ai', 'dsh');
+    const entry = installPackageAt(pkg);
+    rmSync(box.dsh, { force: true });
+    symlinkSync(entry, box.dsh);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.installation?.manager).toBe('unknown');
+    const plan = buildManualUpdatePlan({
+      installation: report.installation,
+      target: '0.2.3',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+  });
+
   // `test -w` is true for root regardless of the mode, so this case can only say
   // something when the suite runs unprivileged.
   const asRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+  it('refuses a pnpm root that its global-dir query does not confirm', () => {
+    const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'), packagePrefix: null });
+    rmSync(box.dsh, { force: true });
+    const globalDir = join(box.home, '.local', 'share', 'pnpm', 'global');
+    const root = join(globalDir, '5', 'node_modules');
+    const pkg = join(root, '@deepseek-ai', 'dsh');
+    mkdirSync(join(pkg, 'lib'), { recursive: true });
+    const entry = join(pkg, 'lib', 'bin.js');
+    writeFileSync(entry, "#!/bin/sh\nprintf 'dsh 0.2.2-rc.3\\n'\n");
+    chmodSync(entry, 0o755);
+    symlinkSync(entry, box.dsh);
+
+    // An unversioned root, or a global-dir query that answers another layout,
+    // is not proof that `--global-dir G` installs into the reported prefix.
+    const pnpm = join(box.home, '.local', 'bin', 'pnpm');
+    writeFileSync(
+      pnpm,
+      [
+        '#!/bin/sh',
+        `if [ "$1" = root ]; then printf '%s\\n' '${root}'; exit 0; fi`,
+        `if [ "$1" = "--config.global-dir=${globalDir}" ]; then printf '%s\\n' '${join(globalDir, '6', 'node_modules')}'; exit 0; fi`,
+        'exit 1',
+      ].join('\n') + '\n',
+    );
+    chmodSync(pnpm, 0o755);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.found).toBe(true);
+    expect(report.installation?.manager).toBe('unknown');
+    const plan = buildManualUpdatePlan({
+      installation: report.installation,
+      target: '0.2.3',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+  });
 
   it.skipIf(asRoot)('reports an unwritable fallback prefix as readonly', () => {
     // A root-owned fallback prefix still needs `sudo env "PATH=$PATH"` in the

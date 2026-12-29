@@ -294,19 +294,17 @@ async function bootstrap(): Promise<void> {
     const installation = report?.installation ?? null;
     const target = versions.snapshot().latest?.version ?? null;
 
-    const kind: 'owned' | 'attached' | 'none' = status.ownedServer
+    const statusKind: 'owned' | 'attached' | 'none' = status.ownedServer
       ? 'owned'
       : status.externalBackend
         ? 'attached'
         : 'none';
-    let unit: { scope: 'system' | 'user'; name: string } | null = null;
-    if (kind === 'attached') {
-      const managed = await supervisor.discoverAttachedUnit();
-      if (managed !== null && managed.scope !== 'none' && managed.unit !== null) {
-        unit = { scope: managed.scope, name: managed.unit };
-      }
-    }
+    // Discover and revalidate the unit before freezing the identity: a probe
+    // failure leaves the unit unknown, which makes the plan copy-only.
+    if (statusKind === 'attached') await supervisor.discoverAttachedUnit();
     const identity = supervisor.backendIdentity();
+    const kind = identity.kind;
+    const unit = identity.unit;
     const plan = buildManualUpdatePlan({
       installation,
       target,
@@ -320,13 +318,7 @@ async function bootstrap(): Promise<void> {
       installation,
       target,
       plan,
-      backend: {
-        kind,
-        pid: identity.kind === kind ? identity.pid : null,
-        startTime: identity.kind === kind ? identity.startTime : null,
-        port: identity.port,
-        unit,
-      },
+      backend: { ...identity },
       nodePath: runtime?.nodePath ?? null,
     });
     const probe: UpdateProbeData = {

@@ -17,6 +17,8 @@ import type { ManualUpdatePlan } from './manual-update.js';
 
 export interface UpdateBackendIdentity {
   kind: 'owned' | 'attached' | 'none';
+  /** Distribution the backend runs in. */
+  distro: string;
   pid: number | null;
   /** `/proc/<pid>/stat` field 22 at launch/attach time. */
   startTime: string | null;
@@ -101,6 +103,7 @@ export function buildUpdateTargetSnapshot(input: UpdateTargetInput): UpdateTarge
     targetVersion: input.target,
     backend: {
       kind: input.backend.kind,
+      distro: input.backend.distro,
       pid: input.backend.pid,
       startTime: input.backend.startTime,
       port: input.backend.port,

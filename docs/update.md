@@ -86,9 +86,12 @@ off (beta.12: `detached` maps to `DETACHED_PROCESS` and breaks console behaviour
 While the console owns the backend, `Supervisor.suspendForUpdate(expected)` sets a
 pause flag:
 
-- it first confirms that the live backend kind, PID, start time and port still match
-  the snapshot the owner confirmed; a changed backend is refused before any pause,
-  signal or stop;
+- inside the serialized pause, before any side effect, it revalidates the complete
+  snapshot identity: for an attached backend the distribution, PID, start time, port,
+  live process ownership and the live unit/scope from the cgroup, followed by a second
+  process check; for an owned backend the PID, start time, port and a live ownership
+  probe; for no backend that no owned/attached process exists and the port is free.
+  Any mismatch or an unknown probe is refused before any pause, signal or stop;
 - the app stops the backend it started itself through the fail-closed
   `stopOwnedServer()` path — the console never kills a pid it did not start, and the
   plan no longer contains `kill <pid>; sleep 2`. Only an explicit probe proving the PID
@@ -97,9 +100,12 @@ pause flag:
   sends no signal. TERM/KILL are delivered by a guarded script that re-checks start
   time, state, command line, host and port immediately before the kill; a failed
   signal, a surviving process after KILL, or an uncheckable process leaves the proof
-  in place, reports a terminal error and starts no replacement. Attached or foreign
-  processes never receive a signal, and clearing a record touches only the record
-  naming the stopped PID;
+  in place, reports a terminal error and starts no replacement. A missing recorded
+  start time is never substituted from a later probe, and stopping a launcher whose
+  PID was never observed is only a best-effort request: unless the launch itself
+  reported an exit, the handle and proof stay and Retry does not start a second
+  backend beside it. Attached or foreign processes never receive a signal, and
+  clearing a record touches only the record naming the stopped PID;
 - recovery, health checks, hand-back and the distribution keepalive re-arm all stay
   quiet. Left running, the supervisor would read the unit stop as a lost backend and
   start its own from the files npm is replacing (the beta.6 `EADDRINUSE` bug).
@@ -141,8 +147,8 @@ exit code: a console the owner closed reports a signal, and npm can fail after w
 
 Every probe shown by the window carries a `confirmationId`: the SHA-256 of an
 immutable target snapshot (distribution, `dsh` path and real path, manager binary,
-prefix, package directory, target version, backend kind/PID/start time/port/unit,
-command list and launch parameters). Pressing **Run in WSL console** sends that id
+prefix, package directory, target version, backend kind/distribution/PID/start
+time/port/unit and scope, command list and launch parameters). Pressing **Run in WSL console** sends that id
 with the displayed list. The app waits for any settings save already in flight,
 re-captures the live target, and refuses any difference field by field before the
 supervisor is paused, the backend is stopped or the console starts; the window then
@@ -203,16 +209,22 @@ operands. It only reads:
 1. the executable a login shell resolves, the minimal `--exec` path, or the
    configured path;
 2. `readlink -f`, the package directory and `package.json` identity;
-3. `npm prefix -g` / `pnpm root -g` and whether the prefix is writable. Standard npm and
-   pnpm locations and every `PATH` directory are tried; a manager is attributed only
-   when its reported prefix contains the resolved executable's package directory
-   (`lib/node_modules/<pkg>`, `node_modules/<pkg>` for npm, `<root>/<pkg>` for pnpm).
-   When the npm prefix no longer contains the package (a Node.js reinstall moves it,
-   #55), the known npm global prefixes `~/.local`, `/usr/local`, `~/.npm-global` and
-   `/usr` are tried only after the reported pnpm root, and a candidate counts only when
-   `readlink -f` of the executable really lands inside the package directory. The
-   reporting manager binary path (`managerbin`) is printed and validated together with
-   prefix and package directory;
+3. `npm prefix -g`, proof of the exact target with `npm root -g --prefix <prefix>`,
+   `pnpm root -g` confirmed with `pnpm --config.global-dir=<global-dir> root -g`, and
+   whether the prefix is writable. Standard npm and pnpm locations and every `PATH`
+   directory are tried. npm is attributed only when the package directory is exactly
+   `<prefix>/lib/node_modules/<pkg>`, the `root -g --prefix` answer resolves to
+   `<prefix>/lib/node_modules`, and `readlink -f` of the executable lands inside that
+   package; a package under `<prefix>/node_modules` is rejected as ambiguous. pnpm is
+   attributed only when the reported root is `<global-dir>/<store-major>/node_modules`,
+   that exact `--config.global-dir` query confirms it, and the executable lands inside
+   `<root>/<pkg>`; an empty or mismatched answer is refused. When the npm prefix no
+   longer contains the package (a Node.js reinstall moves it, #55), the known npm
+   global prefixes `~/.local`, `/usr/local`, `~/.npm-global` and `/usr` are tried only
+   after the reported pnpm root, and a candidate counts only when the exact npm binary
+   proves `<prefix>/lib/node_modules` and the package plus `readlink -f` land inside
+   it. The reporting manager binary path (`managerbin`) is printed and its basename is
+   validated together with prefix and package directory;
 4. `/proc` for other processes running from the same real path;
 5. the versions reported by the app executable and by the login-shell executable.
 
@@ -269,23 +281,29 @@ script the owner can read in the window; going back is one copied install line.
 - `tests/console-update-runner.test.ts` — console argv, base64 encoding, no
   `detached`, `windowsHide: false`, exit/error handling.
 - `tests/manual-update.test.ts` — exact-version guard, downgrade refusal,
-  manager-specific install line, root escalation for an unwritable prefix,
+  manager-specific install line, canonical npm package root and manager basename,
+  npm/pnpm privileged fixtures, root escalation for an unwritable prefix,
   stop/install/start order, console availability per backend and scope.
 - `tests/supervisor.test.ts` — pause suppresses recovery, health checks and the
-  keepalive re-arm; resume brings the backend back; a changed backend identity is
-  refused before any pause or signal.
+  keepalive re-arm; resume brings the backend back; a changed owned backend identity
+  is refused before any pause or signal; cold boot preserves an unprobeable record.
+- `tests/r1-p1-1-attached-identity.test.ts` — full attached backend identity capture
+  and live revalidation at pause: positive run, changed unit/scope, start time,
+  distribution, and unknown probe all end-to-end through the update session.
 - `tests/update-target.test.ts` — immutable full-target snapshot, per-field stale
   rejection (including distro/backend/unit/launch parameters), forged list refusal,
   settings-race serialization, one stable run and lock release.
 - `tests/p1-3-stop.test.ts`, `tests/p1-3-signal-script.test.ts`,
   `tests/gateway-outcomes.test.ts` — fail-closed stop: probe timeout/unknown,
   signal error, KILL survival, PID reuse, foreign process no-signal, matching-record
-  cleanup, guarded signal script executed against a disposable process, and gateway
-  exit-code mapping; the unavoidable `/proc` check-to-kill window is documented.
+  cleanup, cold-boot persisted record on several ports, missing start time and
+  unverified launcher stop, guarded signal script executed against a disposable
+  process, and gateway exit-code mapping; the unavoidable `/proc` check-to-kill
+  window is documented.
 - `tests/inspect.test.ts`, `tests/inspect-script.test.ts`, `tests/managed.test.ts`,
   `tests/dsh-locate.test.ts`, `tests/r09.test.ts` — read-only inspection, packaged
-  manager/prefix/containment discovery (npm, pnpm, multiple prefixes, spaces), unit
-  discovery, provenance.
+  manager/prefix/containment discovery (npm and pnpm canonical root proof, multiple
+  prefixes, spaces, issue #55 fallback proof), unit discovery, provenance.
 
 A real update of the owner's WSL installation is still an owner step: these tests
 cover the script, the decisions and the window. The Windows console itself is only

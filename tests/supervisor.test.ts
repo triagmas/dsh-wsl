@@ -207,18 +207,20 @@ describe('supervisor recovery', () => {
     expect(supervisor.state).toBe('READY');
   });
 
-  it('gives up after the bounded retry budget', async () => {
+  it('stops after a failed restart whose launcher has no verified pid', async () => {
     const harness = createHarness({ config: { maxRestartAttempts: 2 } });
     const supervisor = new Supervisor(harness.deps);
     await supervisor.start();
     expect(supervisor.state).toBe('READY');
 
-    // The next launches never report a PID, so every restart attempt fails.
+    // The next launches never report a PID. The first failed launch leaves an
+    // unverified launcher, so the next attempt refuses to start another backend
+    // beside it instead of burning the rest of the retry budget.
     harness.wsl.options.pid = null;
     harness.wsl.servers[0]?.exit();
     await new Promise((resolve) => setTimeout(resolve, 50));
 
-    expect(harness.wsl.starts.length).toBeGreaterThanOrEqual(3);
+    expect(harness.wsl.starts).toHaveLength(2);
     expect(supervisor.state).toBe('ERROR');
     expect(harness.statuses.at(-1)?.detail).toContain('could not be restarted');
   });
@@ -708,7 +710,7 @@ describe('external backend expectation (boot race)', () => {
     expect(registry.read()).toBeNull();
   });
 
-  it('keeps the fallback record when its process cannot be probed', async () => {
+  it('fails closed when the recorded fallback process cannot be probed', async () => {
     const EXTERNAL_PID = 4711;
     const fallback: OwnedServerRecord = { ...record, port: PORT + 1, pid: 9001, startTime: '777' };
     const registry = createMemoryRegistry(fallback);
@@ -728,13 +730,15 @@ describe('external backend expectation (boot race)', () => {
     });
     const supervisor = new Supervisor(harness.deps);
 
-    await supervisor.start();
+    await expect(supervisor.start()).rejects.toThrow(/could not be checked/);
 
-    // A failed probe is not evidence of a dead process: dropping the record
-    // would orphan a backend that may still be running as a second writer.
-    expect(supervisor.state).toBe('READY');
-    expect(lastStatus(harness.statuses).externalBackend).toBe(true);
-    expect(registry.read()).toMatchObject({ port: PORT + 1, pid: 9001 });
+    // A failed probe is not evidence of a dead process: the proof is kept and
+    // the app neither attaches to the launcher nor starts a second writer.
+    expect(supervisor.state).toBe('ERROR');
+    expect(lastStatus(harness.statuses).externalBackend).toBe(false);
+    expect(registry.read()).toEqual(fallback);
+    expect(harness.wsl.starts).toHaveLength(0);
+    expect(harness.wsl.signals).toHaveLength(0);
   });
 
   it('stops its fallback backend with its own port before serving again', async () => {

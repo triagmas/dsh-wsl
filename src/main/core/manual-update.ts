@@ -119,6 +119,13 @@ export function resolveInstallCommand(installation: DshInstallation, version: st
   if (!isQuotablePath(installation.managerPath)) {
     return { command: null, reason: 'The package manager executable path is missing or not safe to quote, so no command is shown.' };
   }
+  const managerName = installation.managerPath.slice(installation.managerPath.lastIndexOf('/') + 1);
+  if (managerName !== installation.manager) {
+    return {
+      command: null,
+      reason: 'The reported package manager executable is not the manager it claims to be, so no command is shown.',
+    };
+  }
   if (!isQuotablePath(installation.prefix)) {
     return { command: null, reason: 'The global prefix is missing or not safe to quote, so no command is shown.' };
   }
@@ -132,16 +139,18 @@ export function resolveInstallCommand(installation: DshInstallation, version: st
   const managerPath = installation.managerPath;
   const prefix = installation.prefix;
   const packageDir = installation.packageDir;
-  // The package must be the one this manager would replace under that prefix;
-  // a stale package directory elsewhere is not proof of ownership.
+  // The package must be the exact directory the generated install command
+  // targets under that prefix. POSIX npm with `--prefix P` always installs into
+  // `P/lib/node_modules`, so a package under `P/node_modules` is a different
+  // location and is refused as ambiguous instead of being "close enough".
   const expectedPackage =
     installation.manager === 'npm'
-      ? [`${prefix}/lib/node_modules/${DSH_PACKAGE}`, `${prefix}/node_modules/${DSH_PACKAGE}`]
-      : [`${prefix}/${DSH_PACKAGE}`];
-  if (!expectedPackage.includes(packageDir)) {
+      ? `${prefix}/lib/node_modules/${DSH_PACKAGE}`
+      : `${prefix}/${DSH_PACKAGE}`;
+  if (packageDir !== expectedPackage) {
     return {
       command: null,
-      reason: 'The package directory does not match the global prefix reported by the package manager, so no command is shown.',
+      reason: 'The package directory does not match the canonical global layout of the prefix reported by the package manager, so no command is shown.',
     };
   }
   if (!installation.realPath.startsWith(`${packageDir}/`)) {

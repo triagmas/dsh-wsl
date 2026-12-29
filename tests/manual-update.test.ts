@@ -359,4 +359,98 @@ describe('manual update commands', () => {
     expect(plan.state).toBe('unknown');
     expect(plan.commands).toEqual([]);
   });
+
+  it('refuses an npm package under prefix/node_modules because the command targets prefix/lib/node_modules', () => {
+    const prefix = '/home/triag/.npm-global';
+    const wrongPkg = `${prefix}/node_modules/@deepseek-ai/dsh`;
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        prefix,
+        packageDir: wrongPkg,
+        realPath: `${wrongPkg}/bin/dsh.js`,
+        path: `${prefix}/node_modules/.bin/dsh`,
+      }),
+      target: '0.2.2',
+      backend: 'owned',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+    expect(plan.description).toContain('package directory');
+  });
+
+  it('accepts the canonical npm package root and escalates an unwritable prefix', () => {
+    const prefix = '/usr/local';
+    const pkg = `${prefix}/lib/node_modules/@deepseek-ai/dsh`;
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        prefix,
+        packageDir: pkg,
+        realPath: `${pkg}/bin/dsh.js`,
+        path: `${prefix}/bin/dsh`,
+        writable: false,
+      }),
+      target: '0.2.2',
+      backend: 'owned',
+      unit: null,
+    });
+    expect(plan.state).toBe('pending');
+    expect(plan.commands).toEqual([
+      `sudo env "PATH=$PATH" "/usr/bin/npm" install -g --prefix "${prefix}" ${DSH_PACKAGE}@0.2.2`,
+    ]);
+  });
+
+  it('refuses a manager binary that is not the manager it claims to be', () => {
+    for (const managerPath of ['/usr/bin/python3', '/usr/bin/npm-other', '/usr/bin/pnpm']) {
+      const plan = buildManualUpdatePlan({
+        installation: installation({ managerPath }),
+        target: '0.2.2',
+        backend: 'none',
+        unit: null,
+      });
+      expect(plan.state, managerPath).toBe('unknown');
+      expect(plan.commands, managerPath).toEqual([]);
+    }
+  });
+
+  it('escalates a canonical pnpm prefix when the global directory is unwritable', () => {
+    const prefix = '/usr/local/share/pnpm/global/5/node_modules';
+    const pkg = `${prefix}/@deepseek-ai/dsh`;
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        manager: 'pnpm',
+        managerPath: '/usr/bin/pnpm',
+        path: '/usr/local/bin/dsh',
+        prefix,
+        packageDir: pkg,
+        realPath: `${pkg}/bin/dsh.js`,
+        writable: false,
+      }),
+      target: '0.2.2',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('pending');
+    expect(plan.commands).toEqual([
+      `sudo env "PATH=$PATH" "/usr/bin/pnpm" add -g --global-dir "/usr/local/share/pnpm/global" ${DSH_PACKAGE}@0.2.2`,
+    ]);
+  });
+
+  it('refuses a pnpm package that is not directly under the reported root', () => {
+    const prefix = '/home/dev/.local/share/pnpm/global/5/node_modules';
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        manager: 'pnpm',
+        managerPath: '/usr/bin/pnpm',
+        prefix,
+        packageDir: `${prefix}/node_modules/@deepseek-ai/dsh`,
+      }),
+      target: '0.2.2',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+  });
+
 });

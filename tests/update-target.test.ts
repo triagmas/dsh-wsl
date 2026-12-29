@@ -50,6 +50,7 @@ function installation(overrides: Partial<DshInstallation> = {}): DshInstallation
 function backend(overrides: Partial<UpdateBackendIdentity> = {}): UpdateBackendIdentity {
   return {
     kind: 'owned',
+    distro: 'Ubuntu',
     pid: 4242,
     startTime: '918273',
     port: 3080,
@@ -122,7 +123,7 @@ describe('update target snapshot', () => {
     expect(snap.packageDir).toBe('/home/dev/.npm-global/lib/node_modules/@deepseek-ai/dsh');
     expect(snap.installedVersion).toBe('0.2.1');
     expect(snap.targetVersion).toBe('0.2.2');
-    expect(snap.backend).toEqual({ kind: 'owned', pid: 4242, startTime: '918273', port: 3080, unit: null });
+    expect(snap.backend).toEqual({ kind: 'owned', distro: 'Ubuntu', pid: 4242, startTime: '918273', port: 3080, unit: null });
     expect(snap.launch).toEqual({
       port: 3080,
       workspace: '~',
@@ -169,6 +170,7 @@ describe('update target snapshot', () => {
       { name: 'installedVersion', apply: (c) => { c.installedVersion = '0.2.0'; } },
       { name: 'targetVersion', apply: (c) => { c.targetVersion = '0.2.3'; } },
       { name: 'backend.kind', apply: (c) => { c.backend.kind = 'attached'; } },
+      { name: 'backend.distro', apply: (c) => { c.backend.distro = 'Debian'; } },
       { name: 'backend.pid', apply: (c) => { c.backend.pid = 5000; } },
       { name: 'backend.startTime', apply: (c) => { c.backend.startTime = '1'; } },
       { name: 'backend.port', apply: (c) => { c.backend.port = 3081; } },
