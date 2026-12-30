@@ -768,15 +768,15 @@ export class Windows {
   /**
    * Splash doubles as the reconnect overlay while the backend recovers.
    * When the app is hidden it is created without activation, so an always-on-top
-   * window never pops over the desktop uninvited.
+   * window never pops over the desktop uninvited. An existing overlay is only
+   * raised on an activating call; a status update without activation must not
+   * hide an overlay the user explicitly opened from the tray.
    */
   showSplash(options: SplashOptions): void {
     if (this.splash !== null && !this.splash.isDestroyed()) {
       if (options.activate) {
         this.splash.show();
         this.splash.focus();
-      } else {
-        this.splash.hide();
       }
       if (this.status !== null) this.publishStatus(this.status);
       return;

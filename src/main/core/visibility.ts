@@ -27,9 +27,22 @@ export function decideReadyVisibility(input: ReadyVisibilityInput): ReadyVisibil
   return 'keep-hidden';
 }
 
-/** A recovery/error overlay may only take focus when the window is on screen. */
-export function shouldActivateSplash(visible: boolean): boolean {
-  return visible;
+/** State used to decide whether an error/recovery overlay may take focus. */
+export interface SplashActivationInput {
+  /** True when the main app window is visible on screen. */
+  mainVisible: boolean;
+  /** True once the main window has been shown at least once this session. */
+  everShown: boolean;
+}
+
+/**
+ * A terminal error or recovery overlay must be visible on the first launch
+ * (before any window exists) and whenever the app window is open. Once the user
+ * has explicitly hidden the app in the tray, the overlay stays hidden and never
+ * steals focus; Tray Open brings it to the front on request.
+ */
+export function shouldActivateSplash(input: SplashActivationInput): boolean {
+  return input.mainVisible || !input.everShown;
 }
 
 export type TrayOpenAction = 'overlay' | 'window';

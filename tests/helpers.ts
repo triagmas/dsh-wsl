@@ -1,6 +1,7 @@
 import type {
   ExitInfo,
   InspectSharedRequest,
+  KeepaliveSession,
   ResolvedRuntime,
   ServerHandle,
   StartServerRequest,
@@ -120,6 +121,10 @@ export interface FakeWslOptions {
   exitOnStop?: ExitInfo;
   /** PID reported as the listener on a port (attach verification). */
   portOwner?: number | null | ((port: number) => number | null);
+  /** Windows helper PID returned alongside a newly armed keepalive session. */
+  keepaliveWindowsPid?: number | null;
+  /** Linux-side liveness of the keepalive session, as a real WSL probe would report it. */
+  keepaliveProbe?: (linuxPid: number) => boolean;
 }
 
 export class FakeWsl implements WslGateway {
@@ -302,10 +307,17 @@ export class FakeWsl implements WslGateway {
 
   /** Sessions this fake was asked to keep alive, by distribution. */
   readonly keepalives: string[] = [];
+  /** Linux PIDs whose liveness the supervisor checked inside WSL. */
+  readonly keepaliveProbes: number[] = [];
 
-  async ensureKeepalive(distro: string): Promise<number | null> {
+  async ensureKeepalive(distro: string): Promise<KeepaliveSession | null> {
     this.keepalives.push(distro);
-    return KEEPALIVE_PID;
+    return { linuxPid: KEEPALIVE_PID, windowsPid: this.options.keepaliveWindowsPid ?? null };
+  }
+
+  async isKeepaliveAlive(_distro: string, _nodePath: string | null, linuxPid: number): Promise<boolean> {
+    this.keepaliveProbes.push(linuxPid);
+    return this.options.keepaliveProbe === undefined ? true : this.options.keepaliveProbe(linuxPid);
   }
 
   readonly signalRequests: { pid: number; signal: 'TERM' | 'KILL'; startTime: string; port: number }[] = [];
@@ -374,7 +386,7 @@ export interface HarnessOptions {
   discoveryGraceMs?: number;
   discoveryPollMs?: number;
   /** Liveness of a keepalive session; tests decide whether it survived. */
-  keepaliveAlive?: (pid: number) => boolean;
+  keepaliveAlive?: (linuxPid: number, windowsPid: number | null) => boolean | Promise<boolean>;
 }
 
 export function createHarness(options: HarnessOptions = {}) {
