@@ -86,11 +86,15 @@ function sandbox(options: { npmPrefix: string; packagePrefix?: string | null; ro
  * uses. `root -g --prefix P` returns `P/<rootSuffix>`, like POSIX npm does with
  * the canonical `lib/node_modules` layout unless a test deliberately changes it.
  */
-function npmShim(prefix: string, rootSuffix = 'lib/node_modules'): string {
+function npmShim(
+  prefix: string,
+  rootSuffix = 'lib/node_modules',
+  exits: { prefix?: number; root?: number } = {},
+): string {
   return [
     '#!/bin/sh',
     `prefix='${prefix}'`,
-    'if [ "$1" = "prefix" ]; then printf "%s\\n" "$prefix"; exit 0; fi',
+    `if [ "$1" = "prefix" ]; then printf "%s\\n" "$prefix"; exit ${exits.prefix ?? 0}; fi`,
     'if [ "$1" = "root" ]; then',
     'shift 2',
     'p="$prefix"',
@@ -99,7 +103,7 @@ function npmShim(prefix: string, rootSuffix = 'lib/node_modules'): string {
     'shift',
     'done',
     `printf "%s/${rootSuffix}\\n" "$p"`,
-    'exit 0',
+    `exit ${exits.root ?? 0}`,
     'fi',
     'exit 1',
   ].join('\n');
@@ -383,6 +387,121 @@ describe.skipIf(skip)('inspection script prefix detection', () => {
     });
     expect(plan.state).toBe('unknown');
     expect(plan.commands).toEqual([]);
+  });
+
+  it('refuses an npm root query that exits nonzero even when stdout names the canonical root', () => {
+    const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'), packagePrefix: null });
+    const prefix = join(box.home, '.local');
+    const entry = installAt(prefix);
+    rmSync(box.dsh, { force: true });
+    symlinkSync(entry, box.dsh);
+    writeFileSync(join(box.home, '.local', 'bin', 'npm'), npmShim(prefix, 'lib/node_modules', { root: 1 }));
+    chmodSync(join(box.home, '.local', 'bin', 'npm'), 0o755);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.installation?.manager).toBe('unknown');
+    const plan = buildManualUpdatePlan({
+      installation: report.installation,
+      target: '0.2.3',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+  });
+
+  it('refuses an npm prefix query that exits nonzero even when stdout names the prefix', () => {
+    const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'), packagePrefix: null });
+    const prefix = join(box.home, '.local');
+    const entry = installAt(prefix);
+    rmSync(box.dsh, { force: true });
+    symlinkSync(entry, box.dsh);
+    writeFileSync(join(box.home, '.local', 'bin', 'npm'), npmShim(prefix, 'lib/node_modules', { prefix: 1 }));
+    chmodSync(join(box.home, '.local', 'bin', 'npm'), 0o755);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.installation?.manager).toBe('unknown');
+  });
+
+  it('does not use the issue #55 npm fallback when the root query exits nonzero', () => {
+    // The primary npm prefix is elsewhere, so only the fallback candidate
+    // (`~/.local`) holds the package. Its root query prints the canonical path
+    // but exits nonzero, which is not proof of the write target.
+    const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix') });
+    writeFileSync(
+      join(box.home, '.local', 'bin', 'npm'),
+      npmShim(join(tmpdir(), 'dsh-inspect-npm-prefix'), 'lib/node_modules', { root: 1 }),
+    );
+    chmodSync(join(box.home, '.local', 'bin', 'npm'), 0o755);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.installation?.manager).toBe('unknown');
+    const plan = buildManualUpdatePlan({
+      installation: report.installation,
+      target: '0.2.3',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+  });
+
+  it('refuses a pnpm root query that exits nonzero even when stdout names the root', () => {
+    const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'), packagePrefix: null });
+    rmSync(box.dsh, { force: true });
+    const globalDir = join(box.home, '.local', 'share', 'pnpm', 'global');
+    const root = join(globalDir, '5', 'node_modules');
+    const pkg = join(root, '@deepseek-ai', 'dsh');
+    mkdirSync(join(pkg, 'lib'), { recursive: true });
+    const entry = join(pkg, 'lib', 'bin.js');
+    writeFileSync(entry, "#!/bin/sh\nprintf 'dsh 0.2.2-rc.3\\n'\n");
+    chmodSync(entry, 0o755);
+    writeFileSync(join(pkg, 'package.json'), '{"name":"@deepseek-ai/dsh","version":"0.2.2-rc.3"}');
+    symlinkSync(entry, box.dsh);
+
+    const pnpm = join(box.home, '.local', 'bin', 'pnpm');
+    writeFileSync(
+      pnpm,
+      [
+        '#!/bin/sh',
+        `if [ "$1" = root ]; then printf '%s\\n' '${root}'; exit 1; fi`,
+        `if [ "$1" = "--config.global-dir=${globalDir}" ]; then printf '%s\\n' '${root}'; exit 0; fi`,
+        'exit 1',
+      ].join('\n') + '\n',
+    );
+    chmodSync(pnpm, 0o755);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.installation?.manager).toBe('unknown');
+  });
+
+  it('refuses a pnpm global-dir proof query that exits nonzero even when stdout names the root', () => {
+    const box = sandbox({ npmPrefix: join(tmpdir(), 'dsh-inspect-npm-prefix'), packagePrefix: null });
+    rmSync(box.dsh, { force: true });
+    const globalDir = join(box.home, '.local', 'share', 'pnpm', 'global');
+    const root = join(globalDir, '5', 'node_modules');
+    const pkg = join(root, '@deepseek-ai', 'dsh');
+    mkdirSync(join(pkg, 'lib'), { recursive: true });
+    const entry = join(pkg, 'lib', 'bin.js');
+    writeFileSync(entry, "#!/bin/sh\nprintf 'dsh 0.2.2-rc.3\\n'\n");
+    chmodSync(entry, 0o755);
+    writeFileSync(join(pkg, 'package.json'), '{"name":"@deepseek-ai/dsh","version":"0.2.2-rc.3"}');
+    symlinkSync(entry, box.dsh);
+
+    const pnpm = join(box.home, '.local', 'bin', 'pnpm');
+    writeFileSync(
+      pnpm,
+      [
+        '#!/bin/sh',
+        `if [ "$1" = root ]; then printf '%s\\n' '${root}'; exit 0; fi`,
+        `if [ "$1" = "--config.global-dir=${globalDir}" ]; then printf '%s\\n' '${root}'; exit 1; fi`,
+        'exit 1',
+      ].join('\n') + '\n',
+    );
+    chmodSync(pnpm, 0o755);
+
+    const report = parseSharedDshReport(inspect(box));
+    expect(report.installation?.manager).toBe('unknown');
   });
 
   it('does not use the issue #55 fallback for a package under prefix/node_modules', () => {

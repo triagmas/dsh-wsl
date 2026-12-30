@@ -120,7 +120,10 @@ there is logged, not escalated — the owner already sees the console result.
 Only where the app can stop and start the backend itself does the button appear: an
 **app-owned** backend, **no backend**, or an attached backend with a discovered
 **system** unit. A hand-started backend and a **user** unit stay copy-only, because
-the app cannot stop them safely.
+the app cannot stop them safely. A prefix that is not writable by the owner also stays
+copy-only: its install line runs under `sudo`, while the package layout was proven only
+in the unprivileged context, so the app does not claim the target is proven after
+escalation.
 
 ## What the window shows
 
@@ -173,7 +176,8 @@ The plan is built by the pure `buildManualUpdatePlan()` in
 | the attached backend was started by hand | install only, plus "stop the backend by hand before running this command" | no |
 | the backend belongs to DSH WSL | install only — the app stops its own backend before the console runs | yes |
 | no backend is running | install only | yes |
-| the manager is pnpm | `pnpm add -g @deepseek-ai/dsh@<version>` | as above |
+| the prefix is not writable by the owner | same commands with the install under `sudo env "PATH=$PATH" …` | no, copy-only (target under sudo is unproven) |
+| the manager is pnpm | `pnpm add -g @deepseek-ai/dsh@<version>` | as above (except an unwritable prefix) |
 | the manager, installed version or target is unknown | no command, only an explanation | no |
 | the published version could not be checked | no command: the cached target is not presented as current | no |
 
@@ -189,7 +193,10 @@ shows an explicit explanation and no command. Paths with spaces are accepted and
 always quoted; quotes, shell metacharacters, control characters, `..` and ambiguous
 segments are rejected. When the prefix is not writable by the owner, the install line
 itself is escalated (`sudo env "PATH=$PATH" "<managerPath>" …`) and the description
-says so — that is part of every pending branch, not only the system-unit one.
+says so — that is part of every pending branch, not only the system-unit one. Because
+that target was proven only in the unprivileged context, the app disables the console
+Run button for unwritable-prefix plans and keeps the exact commands for manual copy
+into a WSL terminal.
 
 `npm install -g` and `pnpm add -g` are the only install forms. The target must be an
 exact version: ranges, tags and anything a shell could interpret are refused. A unit
@@ -218,7 +225,10 @@ operands. It only reads:
    package; a package under `<prefix>/node_modules` is rejected as ambiguous. pnpm is
    attributed only when the reported root is `<global-dir>/<store-major>/node_modules`,
    that exact `--config.global-dir` query confirms it, and the executable lands inside
-   `<root>/<pkg>`; an empty or mismatched answer is refused. When the npm prefix no
+   `<root>/<pkg>`; an empty or mismatched answer is refused. Every query's exit status
+   is preserved before CRLF normalization: a nonzero `prefix -g`, `root -g --prefix`
+   (including the issue #55 fallback), `pnpm root -g` or `--config.global-dir` proof
+   query is refused even when its stdout names the expected path. When the npm prefix no
    longer contains the package (a Node.js reinstall moves it, #55), the known npm
    global prefixes `~/.local`, `/usr/local`, `~/.npm-global` and `/usr` are tried only
    after the reported pnpm root, and a candidate counts only when the exact npm binary
@@ -282,8 +292,9 @@ script the owner can read in the window; going back is one copied install line.
   `detached`, `windowsHide: false`, exit/error handling.
 - `tests/manual-update.test.ts` — exact-version guard, downgrade refusal,
   manager-specific install line, canonical npm package root and manager basename,
-  npm/pnpm privileged fixtures, root escalation for an unwritable prefix,
-  stop/install/start order, console availability per backend and scope.
+  npm/pnpm privileged fixtures, root escalation for an unwritable prefix, console Run
+  disabled when the target is only proven under sudo, stop/install/start order,
+  console availability per backend and scope.
 - `tests/supervisor.test.ts` — pause suppresses recovery, health checks and the
   keepalive re-arm; resume brings the backend back; a changed owned backend identity
   is refused before any pause or signal; cold boot preserves an unprobeable record.
@@ -296,14 +307,16 @@ script the owner can read in the window; going back is one copied install line.
 - `tests/p1-3-stop.test.ts`, `tests/p1-3-signal-script.test.ts`,
   `tests/gateway-outcomes.test.ts` — fail-closed stop: probe timeout/unknown,
   signal error, KILL survival, PID reuse, foreign process no-signal, matching-record
-  cleanup, cold-boot persisted record on several ports, missing start time and
-  unverified launcher stop, guarded signal script executed against a disposable
-  process, and gateway exit-code mapping; the unavoidable `/proc` check-to-kill
-  window is documented.
+  cleanup, cold-boot persisted record on several ports, missing start time, persisted
+  present→unknown repeat probe with repeated Retry, stop-induced Windows launcher close
+  without a PID, proven pre-stop failed launch without a PID, guarded signal script
+  executed against a disposable process, and gateway exit-code mapping; the unavoidable
+  `/proc` check-to-kill window is documented.
 - `tests/inspect.test.ts`, `tests/inspect-script.test.ts`, `tests/managed.test.ts`,
   `tests/dsh-locate.test.ts`, `tests/r09.test.ts` — read-only inspection, packaged
   manager/prefix/containment discovery (npm and pnpm canonical root proof, multiple
-  prefixes, spaces, issue #55 fallback proof), unit discovery, provenance.
+  prefixes, spaces, issue #55 fallback proof, nonzero manager query exit statuses for
+  npm, the fallback and pnpm), unit discovery, provenance.
 
 A real update of the owner's WSL installation is still an owner step: these tests
 cover the script, the decisions and the window. The Windows console itself is only

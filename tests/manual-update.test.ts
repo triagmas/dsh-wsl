@@ -261,6 +261,58 @@ describe('manual update commands', () => {
     );
   });
 
+  it('does not offer console Run when the install target is only proven through sudo', () => {
+    const unit: ManualUpdateUnit = { scope: 'system', name: 'dsh-web.service' };
+    const npmInstall = `sudo env "PATH=$PATH" "/usr/bin/npm" install -g --prefix "/home/triag/.npm-global" ${DSH_PACKAGE}@0.2.2`;
+    const cases: { backend: 'owned' | 'attached' | 'none'; unit: ManualUpdateUnit | null; commands: string[] }[] = [
+      { backend: 'owned', unit: null, commands: [npmInstall] },
+      { backend: 'none', unit: null, commands: [npmInstall] },
+      { backend: 'attached', unit, commands: ['sudo systemctl stop dsh-web.service', npmInstall, 'sudo systemctl start dsh-web.service'] },
+    ];
+    for (const testCase of cases) {
+      const plan = buildManualUpdatePlan({
+        installation: installation({ writable: false }),
+        target: '0.2.2',
+        backend: testCase.backend,
+        unit: testCase.unit,
+      });
+      const label = `${testCase.backend}/${testCase.unit?.scope ?? 'none'}`;
+      expect(plan.state, label).toBe('pending');
+      expect(plan.commands, label).toEqual(testCase.commands);
+      expect(plan.runInConsole, label).toBe(false);
+      expect(plan.description, label).toContain('needs root');
+      expect(plan.description, label).toMatch(/Run in console is unavailable/i);
+      expect(plan.description, label).toContain('WSL terminal');
+      expect(plan.description, label).not.toContain('app pauses itself');
+      expect(plan.description, label).not.toContain('The app stops its own backend before running this in the console');
+    }
+  });
+
+  it('does not offer console Run for a privilege-escalated pnpm install', () => {
+    const prefix = '/usr/local/share/pnpm/global/5/node_modules';
+    const pkg = `${prefix}/@deepseek-ai/dsh`;
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        manager: 'pnpm',
+        managerPath: '/usr/bin/pnpm',
+        path: '/usr/local/bin/dsh',
+        prefix,
+        packageDir: pkg,
+        realPath: `${pkg}/bin/dsh.js`,
+        writable: false,
+      }),
+      target: '0.2.2',
+      backend: 'owned',
+      unit: null,
+    });
+    expect(plan.commands).toEqual([
+      `sudo env "PATH=$PATH" "/usr/bin/pnpm" add -g --global-dir "/usr/local/share/pnpm/global" ${DSH_PACKAGE}@0.2.2`,
+    ]);
+    expect(plan.runInConsole).toBe(false);
+    expect(plan.description).toMatch(/Run in console is unavailable/i);
+    expect(plan.description).toContain('needs root');
+  });
+
   it('offers the console only where the app can stop and start the backend itself', () => {
     const plan = (backend: 'owned' | 'attached' | 'none', unit: ManualUpdateUnit | null) =>
       buildManualUpdatePlan({ installation: installation(), target: '0.2.2', backend, unit, });

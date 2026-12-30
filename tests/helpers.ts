@@ -49,6 +49,11 @@ export class FakeServer implements ServerHandle {
       urlPort?: number;
       stderr?: string;
       onExit?: () => void;
+      /**
+       * Simulate the Windows launcher closing as a direct consequence of
+       * `stop()` (its `exited` promise resolves during the stop call).
+       */
+      exitOnStop?: ExitInfo;
     } = {},
   ) {
     this.pid = Promise.resolve(options.pid === undefined ? BACKEND_PID : options.pid);
@@ -82,6 +87,12 @@ export class FakeServer implements ServerHandle {
   async stop(): Promise<void> {
     this.stopCalls += 1;
     this.options.onExit?.();
+    if (this.options.exitOnStop !== undefined) {
+      this.exit(this.options.exitOnStop);
+      // Let the supervisor's exit handler observe the close before stop resolves,
+      // like the real gateway's `await exited` does.
+      await Promise.resolve();
+    }
   }
 
   stderrTail(): string {
@@ -101,6 +112,8 @@ export interface FakeWslOptions {
   failPrepare?: boolean;
   /** Simulate a backend that dies before announcing its WebUI URL. */
   exitBeforeReady?: { code: number | null; stderr?: string };
+  /** Simulate the Windows launcher closing when the supervisor calls `stop()`. */
+  exitOnStop?: ExitInfo;
   /** PID reported as the listener on a port (attach verification). */
   portOwner?: number | null | ((port: number) => number | null);
 }
@@ -228,6 +241,7 @@ export class FakeWsl implements WslGateway {
       urlPort: this.options.urlPort ?? request.port,
       announceUrl: exitBeforeReady === undefined ? this.options.announceUrl : false,
       stderr: exitBeforeReady?.stderr,
+      exitOnStop: this.options.exitOnStop,
       onExit: () => {
         if (pid !== null) this.deadPids.add(pid);
       },

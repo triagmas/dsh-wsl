@@ -298,6 +298,93 @@ describe('P1-3 fail-closed stop', () => {
     expect(harness.wsl.signals).toHaveLength(0);
   });
 
+  it('keeps a persisted backend fail-closed when a repeated present probe turns unknown', async () => {
+    for (const recordPort of [3080, 3081]) {
+      const persisted = { ...record, port: recordPort, pid: 9001, startTime: '777' };
+      const registry = createMemoryRegistry(persisted);
+      let recordedProbes = 0;
+      let expectOccupied = false;
+      const harness = createHarness({
+        registry,
+        portState: () => {
+          if (expectOccupied) {
+            expectOccupied = false;
+            return 'occupied';
+          }
+          return 'free';
+        },
+        wsl: {
+          probe: (pid) => {
+            if (pid !== 9001) return backendProbe();
+            recordedProbes += 1;
+            if (recordedProbes % 2 === 1) {
+              // The first check confirms the persisted record; the repeat check
+              // during the same bring-up is inconclusive, while the port probe
+              // between them saw a listener (present -> unknown).
+              expectOccupied = true;
+              return backendProbe({ port: recordPort, startTime: '777' });
+            }
+            throw new ShellError('unexpected', 'A WSL command timed out.', 'See the log for details.');
+          },
+        },
+      });
+      const supervisor = new Supervisor(harness.deps);
+      const label = `record port ${recordPort}`;
+
+      await expect(supervisor.start(), label).rejects.toThrow(/could not be (checked|stopped safely)|left running|not replaced/i);
+      expect(supervisor.state, label).toBe('ERROR');
+      expect(harness.wsl.starts, label).toHaveLength(0);
+      expect(harness.wsl.signals, label).toHaveLength(0);
+      expect(registry.read(), label).toEqual(persisted);
+
+      // Repeated Retry repeats the same present -> unknown pair: the original
+      // record stays and no replacement backend is spawned.
+      await expect(supervisor.retry(), `retry ${label}`).rejects.toThrow(/could not be (checked|stopped safely)|left running|not replaced/i);
+      expect(supervisor.state, `retry ${label}`).toBe('ERROR');
+      expect(harness.wsl.starts, `retry ${label}`).toHaveLength(0);
+      expect(harness.wsl.signals, `retry ${label}`).toHaveLength(0);
+      expect(registry.read(), `retry ${label}`).toEqual(persisted);
+    }
+  });
+
+  it('still treats a launch that exits before stop with no pid as a proven failed launch', async () => {
+    const harness = createHarness({
+      wsl: { pid: null, exitBeforeReady: { code: 127, stderr: "env: 'node': No such file or directory" } },
+    });
+    const supervisor = new Supervisor(harness.deps);
+
+    await expect(supervisor.start()).rejects.toThrow(/exited|process id/i);
+    expect(supervisor.state).toBe('ERROR');
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(harness.wsl.servers[0]?.stopCalls).toBe(1);
+
+    // The launcher exited before stop() was requested, so this is a proven failed
+    // launch (the wrapper never reached a PID); a fresh Retry may start again.
+    await expect(supervisor.retry()).rejects.toThrow(/exited|process id/i);
+    expect(harness.wsl.starts).toHaveLength(2);
+  });
+
+  it('does not treat a Windows launcher close after stop as Linux exit proof when no pid was observed', async () => {
+    const harness = createHarness({
+      wsl: { pid: null, exitOnStop: { code: null, signal: null } },
+    });
+    const supervisor = new Supervisor(harness.deps);
+
+    await expect(supervisor.start()).rejects.toThrow(/could not be (checked|stopped safely)|process id/i);
+    expect(supervisor.state).toBe('ERROR');
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(harness.wsl.signals).toHaveLength(0);
+    expect(harness.wsl.servers[0]?.stopCalls).toBeGreaterThanOrEqual(1);
+
+    // The close observed during stop() is the Windows launcher closing, not a
+    // Linux PID probe: Retry must not start a replacement beside it.
+    await expect(supervisor.retry()).rejects.toThrow(/could not be (checked|stopped safely)|left running|process id/i);
+    expect(supervisor.state).toBe('ERROR');
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(harness.wsl.signals).toHaveLength(0);
+    expect(harness.wsl.servers[0]?.stopCalls).toBeGreaterThanOrEqual(2);
+  });
+
   it('does not treat a launcher stop without a verified pid as completed cleanup', async () => {
     const harness = createHarness({ wsl: { pid: null } });
     const supervisor = new Supervisor(harness.deps);

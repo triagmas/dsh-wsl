@@ -140,6 +140,19 @@ describe('update target snapshot', () => {
     expect(diffUpdateTarget(snap, snapshot())).toBeNull();
   });
 
+  it('keeps console Run unavailable for an install that only a privileged context could prove', async () => {
+    const snap = snapshot({ inst: installation({ writable: false }) });
+    expect(snap.runInConsole).toBe(false);
+    expect(snap.commands[0]).toContain('sudo env "PATH=$PATH"');
+    const { session, state } = fakeSession(snap);
+    const probe = await session.probe(false);
+    expect(probe.runAvailable).toBe(false);
+    await expect(session.run({ confirmationId: probe.confirmationId, commands: probe.commands })).rejects.toThrow(/cannot run in one console/);
+    expect(state.suspendCalls).toBe(0);
+    expect(state.prepareCalls).toBe(0);
+    expect(state.consoleCalls).toHaveLength(0);
+  });
+
   it('builds a probe bound to the snapshot id', () => {
     const snap = snapshot();
     const probe = buildUpdateProbe(snap, probeData(snap));

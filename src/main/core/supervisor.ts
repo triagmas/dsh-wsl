@@ -58,8 +58,17 @@ export interface ServerHandle {
   /** Lines already emitted, so late subscribers never miss the URL line. */
   lines(): string[];
   onLine(listener: (line: string) => void): () => void;
+  /**
+   * Windows-side lifecycle of this launcher (`wsl.exe`): resolves when the
+   * child process closes or cannot be spawned. It is not a probe of the Linux
+   * backend process; after `stop()` it only reports that the launcher ended.
+   * Proof about the backend comes only from `probeProcess`.
+   */
   exited: Promise<ExitInfo>;
-  /** Terminates the Windows-side `wsl.exe` launcher. */
+  /**
+   * Terminates the Windows-side `wsl.exe` launcher. This does not prove that
+   * the Linux backend exited, even when the launcher's close follows the call.
+   */
   stop(): Promise<void>;
   stderrTail(): string;
 }
@@ -284,11 +293,18 @@ export class Supervisor {
   /** Pid of the attached backend: needed to find the unit that owns it. */
   private attachedPid: number | null = null;
   /**
-   * Exit reported by the launcher of the current start. Set only when the
-   * launch itself reports an exit, so the failed start keeps its original
-   * diagnostic; a bare `stop()` acknowledgement is never treated as proof.
+   * Exit reported by the launcher of the current start before `stop()` was
+   * requested. A launch that exits on its own before a PID is observed is a
+   * proven failed launch (the wrapper did not reach the Linux backend); a close
+   * that follows `stop()` is only the Windows launcher ending and is not proof.
    */
   private launchExit: ExitInfo | null = null;
+  /**
+   * True once `stop()` was requested for the current launcher. Exit events
+   * observed after that point are the stop's own launcher close and must never
+   * be recorded as `launchExit` or reused on Retry.
+   */
+  private launchStopRequested = false;
   /**
    * Identity of the attached backend captured when it was verified. The update
    * window binds these fields and the serialized pause revalidates them live
@@ -1113,6 +1129,20 @@ export class Supervisor {
       let startOwn = false;
       if (portState === 'occupied') {
         const existing = await this.verifyRecordedServer();
+        if (existing.verdict === 'unknown') {
+          // The first probe confirmed an owned persisted backend, then the repeat
+          // probe was inconclusive. The port being (or becoming) free does not
+          // prove that process exited; keep the original record and start nothing.
+          keepProof = true;
+          this.deps.log.warn(
+            `the recorded backend pid=${existing.record?.pid ?? 'unknown'} could not be re-checked; keeping the ownership proof`,
+          );
+          throw new ShellError(
+            'backend-lost',
+            'The recorded backend could not be checked, so it was left running and not replaced.',
+            'WSL did not answer while the recorded backend was being re-checked; no replacement backend was started. Use Retry once WSL responds.',
+          );
+        }
         const situation = classifyPortSituation(portState, existing.verdict);
         if (situation === 'collision') {
           // The record is the only proof of ownership the next start can use;
@@ -1302,10 +1332,13 @@ export class Supervisor {
       this.server = handle;
       this.owned = true;
       this.launchExit = null;
+      this.launchStopRequested = false;
 
       void handle.exited
         .then((exit) => {
-          if (this.server === handle && this.launchExit === null) this.launchExit = exit;
+          if (this.server === handle && !this.launchStopRequested && this.launchExit === null) {
+            this.launchExit = exit;
+          }
           return this.handleServerExit(exit, generation);
         })
         .catch((error: unknown) => this.deps.log.error(`exit handler failed: ${describe(error)}`));
@@ -1950,6 +1983,7 @@ export class Supervisor {
       const handle = this.server;
       this.server = null;
       this.launchExit = null;
+      this.launchStopRequested = false;
       await handle.stop().catch(() => undefined);
     }
     if (pid !== null) {
@@ -2005,17 +2039,24 @@ export class Supervisor {
       if (this.server !== null) {
         // Spawned but no PID was observed: stopping the launcher is only a best
         // effort request, not proof that the Linux process exited. Only an exit
-        // event the launch itself reported makes this cleanup conclusive.
-        // Otherwise keep the handle and the proof so Retry never starts a
-        // second backend on top of an unverified one.
+        // the launch reported BEFORE this stop was requested proves the launch
+        // failed before reaching the Linux backend. A close caused by stop() is
+        // the Windows launcher ending, so keep the handle and the proof and let
+        // Retry fail closed instead of starting a second backend beside it.
         this.deps.log.warn('stopping backend launcher without a verified pid');
         const handle = this.server;
+        // Let an already-settled launcher exit record itself before this stop can
+        // claim the close as its own.
+        await Promise.resolve();
+        const exitBeforeStop = this.launchExit;
+        this.launchStopRequested = true;
         await handle.stop().catch(() => undefined);
-        if (this.launchExit === null) {
+        if (exitBeforeStop === null) {
           return { status: 'unknown', reason: 'the backend process id was not observed' };
         }
         this.server = null;
         this.launchExit = null;
+        this.launchStopRequested = false;
         this.owned = false;
         this.serverStartTime = null;
         return { status: 'stopped' };

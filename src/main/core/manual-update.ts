@@ -84,7 +84,9 @@ export interface ManualUpdatePlan {
   /**
    * True when the whole command list can run as one script in a visible WSL
    * console: the app stops its own backend itself, or the attached backend has
-   * exactly one system unit to stop and start.
+   * exactly one system unit to stop and start. False when the prefix is not
+   * writable: the target was proven only in the unprivileged context, while the
+   * generated install line would run under `sudo`.
    */
   runInConsole: boolean;
 }
@@ -210,7 +212,9 @@ function unknown(installed: string | null, description: string): ManualUpdatePla
 function rootNote(installation: DshInstallation): string {
   return installation.writable
     ? ''
-    : ' The global prefix is not writable by your user, so the install needs root.';
+    : ' The global prefix is not writable by your user, so the install needs root.' +
+        ' The app cannot prove the install target under sudo, so Run in console is unavailable;' +
+        ' copy and run these commands in a WSL terminal.';
 }
 
 /**
@@ -288,10 +292,12 @@ export function buildManualUpdatePlan(input: ManualUpdateInput): ManualUpdatePla
       state: 'pending',
       commands: [install],
       description:
-        'The app stops its own backend before running this in the console, because quitting leaves that backend running.' +
-        ' If you run the command yourself, stop that backend first.' +
+        (input.installation.writable
+          ? 'The app stops its own backend before running this in the console, because quitting leaves that backend running.' +
+            ' If you run the command yourself, stop that backend first.'
+          : 'Quitting leaves the app-owned backend running. Stop that backend first, then run this command in a WSL terminal.') +
         rootNote(input.installation),
-      runInConsole: true,
+      runInConsole: input.installation.writable,
     };
   }
 
@@ -309,6 +315,7 @@ export function buildManualUpdatePlan(input: ManualUpdateInput): ManualUpdatePla
 
   if (input.backend === 'attached' && input.unit !== null) {
     const prefix = input.unit.scope === 'system' ? 'sudo systemctl' : 'systemctl --user';
+    const canRun = input.installation.writable && input.unit.scope === 'system';
     return {
       installed,
       state: 'pending',
@@ -321,10 +328,12 @@ export function buildManualUpdatePlan(input: ManualUpdateInput): ManualUpdatePla
       // away as a lost backend and would start its own from the installation npm
       // is replacing (the beta.6 EADDRINUSE bug).
       description:
-        `Run in the console and the app pauses itself, stops ${input.unit.name}, installs ${target}, and starts it again. ` +
-        'You can also run these lines yourself in a WSL terminal.' +
+        (canRun
+          ? `Run in the console and the app pauses itself, stops ${input.unit.name}, installs ${target}, and starts it again. ` +
+            'You can also run these lines yourself in a WSL terminal.'
+          : `Run these commands yourself in a WSL terminal: stop ${input.unit.name}, install ${target}, then start it again.`) +
         rootNote(input.installation),
-      runInConsole: input.unit.scope === 'system',
+      runInConsole: canRun,
     };
   }
 
@@ -344,7 +353,11 @@ export function buildManualUpdatePlan(input: ManualUpdateInput): ManualUpdatePla
     installed,
     state: 'pending',
     commands: [install],
-    description: 'No backend is running. The console installs the exact version and reports the result.' + rootNote(input.installation),
-    runInConsole: true,
+    description:
+      (input.installation.writable
+        ? 'No backend is running. The console installs the exact version and reports the result.'
+        : 'No backend is running. Run this command yourself in a WSL terminal.') +
+      rootNote(input.installation),
+    runInConsole: input.installation.writable,
   };
 }

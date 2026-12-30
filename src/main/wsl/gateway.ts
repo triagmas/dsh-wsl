@@ -336,6 +336,9 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         for (const line of stderrBuffer.push(chunk)) emit(`[stderr] ${stripAnsi(line)}`);
       });
 
+      // The child `close` event reports the Windows `wsl.exe` launcher's
+      // lifecycle, including a close caused by `stop()` killing it. It is not a
+      // Linux PID probe: proof about the backend comes only from `probeProcess`.
       const exited = new Promise<ExitInfo>((resolve) => {
         child.once('error', (error: NodeJS.ErrnoException) => {
           if (!pidSettled) {
@@ -365,6 +368,8 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         },
         exited,
         async stop() {
+          // Terminates the Windows launcher; the Linux backend process is not
+          // proven exited by this call or by the launcher's later close event.
           if (child.exitCode !== null || child.signalCode !== null) return;
           child.kill();
           await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3_000))]);
