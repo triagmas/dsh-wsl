@@ -515,6 +515,9 @@ describe.skipIf(!shellAvailable)('launcher scripts execute as designed', () => {
     try {
       const root = join(home, '.local/share/wsl-web-shell');
       mkdirSync(join(root, 'dsh-home'), { recursive: true });
+      // Existing private profile fixture: the root and managed dirs are 0700.
+      chmodSync(root, 0o700);
+      chmodSync(join(root, 'dsh-home'), 0o700);
       writeFileSync(join(root, 'dsh-home', 'keep.yaml'), 'user data\n');
       writeFileSync(join(root, 'notes.txt'), 'notes\n');
 
@@ -598,6 +601,7 @@ describe.skipIf(!shellAvailable)('launcher scripts execute as designed', () => {
         mkdirSync(outside);
         const root = join(home, '.local/share/wsl-web-shell');
         mkdirSync(root, { recursive: true });
+        chmodSync(root, 0o700);
         symlinkSync(outside, join(root, managed));
 
         const result = runScript(PREPARE_ISOLATION_SCRIPT, [SCRIPT_ARGV0, ROOT], home);

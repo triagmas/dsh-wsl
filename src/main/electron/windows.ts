@@ -7,7 +7,15 @@
  * settings windows are app-owned local pages with tiny, explicit preload
  * bridges.
  */
-import { BrowserWindow, WebContentsView, screen, session, shell, type Session } from 'electron';
+import {
+  BrowserWindow,
+  WebContentsView,
+  screen,
+  session,
+  shell,
+  type Session,
+  type WebContents,
+} from 'electron';
 import { join } from 'node:path';
 import type { Logger } from '../core/logger.js';
 import type { ShellStatus, VersionSnapshot } from '../../shared/types.js';
@@ -511,11 +519,11 @@ export class Windows {
   configureSession(): Session {
     if (this.backendSession !== null) return this.backendSession;
     const backendSession = session.fromPartition(PARTITION);
-    backendSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
-      callback(decidePermission(permission, details));
+    backendSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      callback(this.permissionAllowed(webContents, permission, details, null));
     });
-    backendSession.setPermissionCheckHandler((_webContents, permission, _origin, details) =>
-      decidePermission(permission, details),
+    backendSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) =>
+      this.permissionAllowed(webContents, permission, details, requestingOrigin),
     );
     backendSession.on('will-download', (event) => {
       // Downloads from backend content are not part of the product.
@@ -524,6 +532,29 @@ export class Windows {
     });
     this.backendSession = backendSession;
     return backendSession;
+  }
+
+  /**
+   * Recompute the trust boundary on every request: the exact active origin, the
+   * current backend view's WebContents, and whether the app window is visible.
+   * Electron exposes no user-gesture flag here, so the visible-window and frame
+   * checks are the enforceable context.
+   */
+  private permissionAllowed(
+    webContents: WebContents | null,
+    permission: string,
+    details: unknown,
+    requestingOrigin: string | null,
+  ): boolean {
+    const backend = this.backendView;
+    return decidePermission({
+      permission,
+      details,
+      activeOrigin: this.options.origin(),
+      fromBackendContents: backend !== null && webContents === backend.webContents,
+      windowVisible: this.isMainVisible(),
+      requestingOrigin,
+    });
   }
 
   showMain(): void {

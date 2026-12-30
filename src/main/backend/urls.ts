@@ -42,6 +42,43 @@ export function buildOrigin(port: number, host: string = LOOPBACK_HOST): string 
   return `http://${host}:${port}`;
 }
 
+/**
+ * Parse an exact canonical loopback origin (`http://127.0.0.1:<port>`).
+ * Anything else — another scheme/host, credentials, a path/query/hash or a
+ * trailing slash — returns null so callers deny by default.
+ */
+export function parseLoopbackOrigin(candidate: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' || url.hostname !== LOOPBACK_HOST) return null;
+  if (url.username !== '' || url.password !== '') return null;
+  if (url.port === '') return null;
+  if (url.pathname !== '/' || url.search !== '' || url.hash !== '') return null;
+  if (url.origin !== candidate) return null;
+  const port = Number(url.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return url;
+}
+
+/** True only when `candidate` is an HTTP URL on exactly the trusted origin. */
+export function isSameLoopbackOrigin(candidate: string, origin: string): boolean {
+  const trusted = parseLoopbackOrigin(origin);
+  if (trusted === null) return false;
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:') return false;
+  if (url.username !== '' || url.password !== '') return false;
+  return url.origin === trusted.origin;
+}
+
 const TOKEN_PATTERN = /^[A-Za-z0-9._~-]{16,512}$/;
 
 /**
@@ -90,6 +127,53 @@ export function parseStartupLine(
     origin: buildOrigin(expectation.port, expectedHost),
     url,
   };
+}
+
+export const MAX_BOOTSTRAP_REDIRECTS = 3;
+
+export type BootstrapUrlResult =
+  | { ok: true; tokenUrl: string; token: string; origin: string; url: URL }
+  | { ok: false; error: StartupUrlError };
+
+/** Parse the bare startup token URL (no `dsh web: ` prefix) for exchange. */
+export function parseBootstrapTokenUrl(candidate: string): BootstrapUrlResult {
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { ok: false, error: 'malformed-url' };
+  }
+  if (parsed.port === '') return { ok: false, error: 'unexpected-port' };
+  const result = parseStartupLine(`${STARTUP_LINE_PREFIX}${candidate}`, { port: Number(parsed.port) });
+  if (!result.ok) return result;
+  return { ok: true, tokenUrl: result.tokenUrl, token: result.token, origin: result.origin, url: result.url };
+}
+
+export type BootstrapRedirectReason =
+  | 'missing-location'
+  | 'invalid-location'
+  | 'cross-origin-redirect';
+
+/**
+ * Accept only the clean same-origin root redirect described by the upstream
+ * contract. Anything else is refused before a second request is made, so a
+ * tampered Location can never reach a foreign host/port/scheme or a token URL.
+ */
+export function resolveBootstrapRedirect(
+  location: string | null,
+  origin: string,
+): { ok: true; url: string } | { ok: false; reason: BootstrapRedirectReason } {
+  if (parseLoopbackOrigin(origin) === null) return { ok: false, reason: 'invalid-location' };
+  if (location === null || location === '') return { ok: false, reason: 'missing-location' };
+  if (location.length > 2048 || /[\u0000-\u0020\u007f]/.test(location)) {
+    return { ok: false, reason: 'invalid-location' };
+  }
+  const cleanRoot = `${origin}/`;
+  if (location === cleanRoot || location === '/' || location === './' || location === '.') {
+    return { ok: true, url: cleanRoot };
+  }
+  if (location === origin) return { ok: true, url: cleanRoot };
+  return { ok: false, reason: 'cross-origin-redirect' };
 }
 
 /**
@@ -147,9 +231,36 @@ export function isSafeExternalUrl(candidate: string): boolean {
  * status message, a crash report or the UI.
  */
 export function redactSecrets(text: string): string {
-  return text
-    .replace(/([?&]token=)[^&\s"'<>]+/gi, '$1[redacted]')
-    .replace(/(\btoken["']?\s*[:=]\s*["']?)[A-Za-z0-9._~-]{16,}/gi, '$1[redacted]');
+  return (
+    text
+      // Query/form token parameters.
+      .replace(/([?&]token=)[^&\s"'<>]+/gi, '$1[redacted]')
+      // Authorization headers and standalone bearer/basic credentials.
+      .replace(/(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[redacted]')
+      // Known provider/API key shapes.
+      .replace(/\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b/g, '[redacted]')
+      .replace(/\bsk_(?:live|test)_[A-Za-z0-9]{16,}\b/g, '[redacted]')
+      .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, '[redacted]')
+      .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[redacted]')
+      .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[redacted]')
+      .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[redacted]')
+      .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[redacted]')
+      // JSON/quoted key-value secrets (apiKey, token, secret, password).
+      .replace(
+        /(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)["']?\s*[:=]\s*["'])(?!\[redacted\])[^"'\s]{8,}(["'])/gi,
+        '$1[redacted]$2',
+      )
+      // Unquoted key-value secrets.
+      .replace(
+        /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)\b\s*[:=]\s*)(?!["']?\[redacted\])([A-Za-z0-9._~+/=-]{8,})/gi,
+        '$1[redacted]',
+      )
+      // Environment assignments such as DEEPSEEK_API_KEY=...
+      .replace(
+        /\b([A-Z][A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)\s*[:=]\s*["']?)(?!\[redacted\])[^\s"',;]{8,}/g,
+        '$1[redacted]',
+      )
+  );
 }
 
 /** True when the text still contains something that looks like a live token. */

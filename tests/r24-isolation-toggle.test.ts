@@ -66,8 +66,11 @@ async function createFixture(): Promise<Fixture> {
   await chmod(dsh, 0o755);
 
   const isolationRoot = join(home, '.local', 'share', 'wsl-web-shell');
+  await mkdir(isolationRoot, { recursive: true });
+  await chmod(isolationRoot, 0o700);
   for (const dir of ['dsh-home', 'agents', 'cache', 'tmp', 'workspace', 'update']) {
     await mkdir(join(isolationRoot, dir), { recursive: true });
+    await chmod(join(isolationRoot, dir), 0o700);
   }
   return { root, home, dsh, node, isolationRoot };
 }

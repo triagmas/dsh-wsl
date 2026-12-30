@@ -41,10 +41,23 @@ export const WSL_EXE = 'wsl.exe';
  * shell text.
  *
  * Exit codes: 64 malformed argument, 65 unusable workspace, 66 unsafe isolation
- * root, 67 symlinked or missing isolation directory.
+ * root, 67 symlinked or missing isolation directory, 68 unsafe private state
+ * (wrong owner or mode other than 0700 on an existing root/managed directory).
  */
+const PRIVATE_DIR_CHECK = [
+  'check_private_dir() {',
+  'p="$1"; label="$2";',
+  'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "wsl-web-shell: $label is missing or a symlink" >&2; exit 67; fi;',
+  'owner=$(stat -c %u "$p" 2>/dev/null) || { echo "wsl-web-shell: could not verify $label ownership and permissions; owner-only (mode 700) is required" >&2; exit 68; };',
+  'mode=$(stat -c %a "$p" 2>/dev/null) || { echo "wsl-web-shell: could not verify $label ownership and permissions; owner-only (mode 700) is required" >&2; exit 68; };',
+  'if [ "$owner" != "$(id -u)" ]; then echo "wsl-web-shell: $label is not owned by the current user; owner-only (mode 700) is required" >&2; exit 68; fi;',
+  'if [ "$mode" != "700" ]; then echo "wsl-web-shell: $label must be owner-only (mode 700); refusing unsafe permissions. Fix the directory mode manually or move it to a filesystem that presents owner-only directories (DrvFS/ACL may not)" >&2; exit 68; fi;',
+  '};',
+];
+
 export const START_WRAPPER_SCRIPT = [
   'dsh="$0"; host="$1"; port="$2"; root="$3"; node="$4"; ws="$5"; iroot="";',
+  ...PRIVATE_DIR_CHECK,
   'if [ "$root" != "-" ]; then',
   'case "$root" in "~"|"~/") echo "wsl-web-shell: isolation root must be a dedicated subtree" >&2; exit 66;;',
   '"~/"*) rz="${root#"~/"}"; rbase="$HOME";;',
@@ -53,9 +66,17 @@ export const START_WRAPPER_SCRIPT = [
   'case "$rz" in *[!A-Za-z0-9._~/@+-]*) echo "wsl-web-shell: rejected isolation root" >&2; exit 64;; esac;',
   'case "/$rz/" in *"/../"*|*"/./"*|*"//"*) echo "wsl-web-shell: rejected isolation root" >&2; exit 66;; esac;',
   'case "$rz" in */*) ;; *) echo "wsl-web-shell: isolation root must be a dedicated subtree" >&2; exit 66;; esac;',
-  'if [ -n "$rbase" ]; then iroot="$HOME/$rz"; else iroot="/$rz"; fi;',
+  'if [ -n "$rbase" ]; then home_real=$(cd "$HOME" && pwd -P) || exit 67; iroot="$home_real/$rz"; else home_real=""; iroot="/$rz"; fi;',
+  'walked="$home_real"; for seg in $(printf "%s" "$rz" | tr "/" " "); do walked="$walked/$seg"; if [ -L "$walked" ]; then echo "wsl-web-shell: symlink in isolation path" >&2; exit 67; fi; done;',
   '[ -d "$iroot" ] && [ ! -L "$iroot" ] || { echo "wsl-web-shell: isolation root is missing or a symlink" >&2; exit 67; };',
-  'for d in dsh-home agents cache tmp workspace update; do [ -d "$iroot/$d" ] && [ ! -L "$iroot/$d" ] || { echo "wsl-web-shell: isolation directory is missing or a symlink" >&2; exit 67; }; done;',
+  'real=$(cd "$iroot" && pwd -P) || exit 67;',
+  '[ "$real" = "$iroot" ] || { echo "wsl-web-shell: isolation root resolves outside its configured path" >&2; exit 67; };',
+  'check_private_dir "$iroot" "isolation root";',
+  'for d in dsh-home agents cache tmp workspace update; do',
+  'cur="$iroot"; for seg in $(printf "%s" "$d" | tr "/" " "); do cur="$cur/$seg"; if [ -L "$cur" ]; then echo "wsl-web-shell: isolation directory is a symlink" >&2; exit 67; fi; done;',
+  '[ -d "$iroot/$d" ] && [ ! -L "$iroot/$d" ] || { echo "wsl-web-shell: isolation directory is missing or a symlink" >&2; exit 67; };',
+  'check_private_dir "$iroot/$d" "isolation directory";',
+  'done;',
   'fi;',
   'case "$ws" in "~") if [ -n "$iroot" ]; then ws="$iroot/workspace"; else ws="$HOME"; fi;; "~/"*) ws="$HOME/${ws#"~/"}";; /*) ;; *) echo "wsl-web-shell: rejected workspace" >&2; exit 64;; esac;',
   '[ -d "$ws" ] || { echo "wsl-web-shell: workspace directory not found" >&2; exit 65; };',
@@ -99,10 +120,13 @@ export const SCRIPT_ARGV0 = 'wsl-web-shell';
  *   removed.
  *
  * Exit codes: 64 malformed argument, 66 unsafe root, 67 symlink or non-canonical
- * placement, 70 creation failed.
+ * placement, 68 unsafe owner/mode on an existing root or managed directory,
+ * 70 creation failed. Existing paths are never chmod'ed or chowned: an unsafe
+ * profile is refused with a clear message instead.
  */
 export const PREPARE_ISOLATION_SCRIPT = [
   'root="$1";',
+  ...PRIVATE_DIR_CHECK,
   'case "$root" in',
   '"~"|"~/") echo "wsl-web-shell: isolation root must be a dedicated subtree" >&2; exit 66;;',
   '"~/"*) rel="${root#"~/"}"; base="$HOME";;',
@@ -119,11 +143,13 @@ export const PREPARE_ISOLATION_SCRIPT = [
   '[ ! -L "$expected" ] || { echo "wsl-web-shell: isolation root is a symlink" >&2; exit 67; };',
   'real=$(cd "$expected" && pwd -P) || exit 67;',
   '[ "$real" = "$expected" ] || { echo "wsl-web-shell: isolation root resolves outside its configured path" >&2; exit 67; };',
+  'check_private_dir "$expected" "isolation root";',
   'for d in dsh-home agents cache tmp workspace update; do',
   'cur="$expected"; for seg in $(printf "%s" "$d" | tr "/" " "); do cur="$cur/$seg"; if [ -L "$cur" ]; then echo "wsl-web-shell: isolation directory is a symlink" >&2; exit 67; fi; done;',
   'mkdir -p "$expected/$d" || exit 70;',
   '[ ! -L "$expected/$d" ] || { echo "wsl-web-shell: isolation directory is a symlink" >&2; exit 67; };',
   '[ "$(cd "$expected/$d" && pwd -P)" = "$expected/$d" ] || { echo "wsl-web-shell: isolation directory resolves outside its configured path" >&2; exit 67; };',
+  'check_private_dir "$expected/$d" "isolation directory";',
   'done;',
   'printf "%s\\n" "$expected"',
 ].join(' ');

@@ -131,23 +131,151 @@ export function stripAnsi(text: string): string {
   return text.replace(/\u001B\[[0-9;?]*[A-Za-z]/g, '');
 }
 
-/** Incremental newline splitter for streamed child-process output. */
+/**
+ * Incremental newline splitter with bounded per-line memory.
+ *
+ * A single line is kept only up to `maxLength` characters (the beginning is
+ * preserved, matching the old slice behaviour for multiline output); the rest
+ * is counted and reported as `[truncated N chars]` when the line ends or is
+ * flushed. Chunks are never concatenated with the full pending line, so huge
+ * streamed lines cannot grow memory without bound.
+ */
 export class LineBuffer {
   private pending = '';
+  private dropped = 0;
+  private skipLeadingLF = false;
 
   constructor(private readonly maxLength = 8192) {}
 
+  private appendSlice(source: string, start: number, end: number): void {
+    const length = end - start;
+    if (length <= 0) return;
+    const room = Math.max(0, this.maxLength - this.pending.length);
+    if (room > 0) {
+      const take = Math.min(room, length);
+      this.pending += source.slice(start, start + take);
+      this.dropped += length - take;
+    } else {
+      this.dropped += length;
+    }
+  }
+
+  private emitPending(): string {
+    const suffix = this.dropped > 0 ? ` [truncated ${this.dropped} chars]` : '';
+    const line = `${this.pending}${suffix}`;
+    this.pending = '';
+    this.dropped = 0;
+    return line;
+  }
+
   push(chunk: string): string[] {
-    this.pending += chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-    const lines = this.pending.split('\n');
-    this.pending = lines.pop() ?? '';
-    if (this.pending.length > this.maxLength) this.pending = this.pending.slice(-this.maxLength);
+    const lines: string[] = [];
+    if (chunk.length === 0) return lines;
+    let input = chunk;
+    if (this.skipLeadingLF) {
+      if (input.startsWith('\n')) input = input.slice(1);
+      this.skipLeadingLF = false;
+      if (input.length === 0) return lines;
+    }
+    const endedWithCR = input.endsWith('\r');
+    const breaks = /\r\n|\r|\n/g;
+    let start = 0;
+    for (;;) {
+      breaks.lastIndex = start;
+      const match = breaks.exec(input);
+      const end = match === null ? input.length : match.index;
+      this.appendSlice(input, start, end);
+      if (match === null) break;
+      lines.push(this.emitPending());
+      start = breaks.lastIndex;
+      if (start === input.length) break;
+    }
+    this.skipLeadingLF = endedWithCR;
     return lines;
   }
 
   flush(): string[] {
-    const rest = this.pending;
-    this.pending = '';
-    return rest === '' ? [] : [rest];
+    if (this.pending === '' && this.dropped === 0) return [];
+    return [this.emitPending()];
+  }
+}
+
+/** Bounded tail of a byte stream, keeping the newest bytes. */
+export class BoundedByteBuffer {
+  private chunks: Buffer[] = [];
+  private size = 0;
+  private dropped = 0;
+
+  constructor(private readonly maxBytes: number) {}
+
+  push(chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    if (chunk.length >= this.maxBytes) {
+      this.dropped += this.size + chunk.length - this.maxBytes;
+      const tail = chunk.subarray(chunk.length - this.maxBytes);
+      this.chunks = [Buffer.from(tail)];
+      this.size = tail.length;
+      return;
+    }
+    this.chunks.push(chunk);
+    this.size += chunk.length;
+    while (this.size > this.maxBytes && this.chunks.length > 0) {
+      const first = this.chunks[0] as Buffer;
+      const excess = this.size - this.maxBytes;
+      if (first.length <= excess) {
+        this.chunks.shift();
+        this.size -= first.length;
+        this.dropped += first.length;
+      } else {
+        this.chunks[0] = Buffer.from(first.subarray(excess));
+        this.size -= excess;
+        this.dropped += excess;
+      }
+    }
+  }
+
+  get droppedBytes(): number {
+    return this.dropped;
+  }
+
+  toBuffer(): Buffer {
+    return Buffer.concat(this.chunks, this.size);
+  }
+}
+
+/** Bounded character tail with an explicit truncation marker. */
+export class BoundedTextTail {
+  private text = '';
+  private dropped = 0;
+
+  constructor(
+    private readonly maxLength = 4000,
+    private readonly label = 'stderr',
+  ) {}
+
+  push(chunk: string): void {
+    if (chunk.length === 0) return;
+    if (chunk.length >= this.maxLength) {
+      this.dropped += this.text.length + chunk.length - this.maxLength;
+      this.text = chunk.slice(-this.maxLength);
+      return;
+    }
+    const combined = this.text + chunk;
+    if (combined.length > this.maxLength) {
+      const excess = combined.length - this.maxLength;
+      this.dropped += excess;
+      this.text = combined.slice(-this.maxLength);
+    } else {
+      this.text = combined;
+    }
+  }
+
+  get droppedChars(): number {
+    return this.dropped;
+  }
+
+  toString(): string {
+    const body = stripAnsi(this.text);
+    return this.dropped > 0 ? `[${this.label} truncated ${this.dropped} chars]\n${body}` : body;
   }
 }

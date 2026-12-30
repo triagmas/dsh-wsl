@@ -730,7 +730,7 @@ export class Supervisor {
       const parsed = parseTokenUrl(line, { port: this.port() });
       if (!parsed.ok) return false;
       const status = await this.deps.web.bootstrapToken(parsed.tokenUrl);
-      if (status !== 200 && status !== 303) return false;
+      if (status !== 200) return false;
       this.deps.log.info(`re-authorized against ${managed.unit} with the launch URL from its journal`);
       return true;
     } catch (error) {
@@ -760,7 +760,7 @@ export class Supervisor {
         );
       }
       const status = await this.deps.web.bootstrapToken(parsed.tokenUrl);
-      if (status !== 200 && status !== 303) {
+      if (status !== 200) {
         this.deps.log.warn(`manual re-authorization was not accepted (status ${status})`);
         throw new ShellError(
           'auth-failed',
@@ -879,6 +879,23 @@ export class Supervisor {
     if (persisted.status === 'owned') throw stale();
     if (this.attached || this.owned || this.serverPid !== null || this.server !== null) throw stale();
     if ((await this.deps.probePort(expected.port)) !== 'free') throw stale();
+    // A saved backend record can appear (or the target can change) while the
+    // awaited port probe is in flight; re-read both after it settles.
+    const after = this.deps.config();
+    if (
+      after.distro !== expected.distro ||
+      after.port !== expected.port ||
+      expected.port !== this.port() ||
+      expected.distro !== this.distro()
+    ) {
+      throw stale();
+    }
+    if (this.attached || this.owned || this.serverPid !== null || this.server !== null) throw stale();
+    // The first check above proved there was no usable saved record. If a record
+    // appeared while the port probe was in flight, the snapshot no longer
+    // describes the current state: fail closed and leave that record untouched
+    // rather than clearing it through a later probe.
+    if (this.persistedRecordForCurrentTarget() !== null) throw stale();
   }
 
   /**
@@ -1544,8 +1561,12 @@ export class Supervisor {
       if (status === 401 || status === 403) {
         throw new ShellError('auth-failed', 'The WebUI rejected the startup token.', 'Restart the backend from the tray menu.');
       }
-      if (status >= 400) {
-        throw new ShellError('auth-failed', `The WebUI login exchange failed (HTTP ${status}).`, 'Restart the backend from the tray menu.');
+      if (status !== 200) {
+        throw new ShellError(
+          'auth-failed',
+          `The WebUI login exchange failed (HTTP ${status}).`,
+          'Restart the backend from the tray menu.',
+        );
       }
     } finally {
       this.startInFlight = false;
