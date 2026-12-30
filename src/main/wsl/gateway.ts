@@ -50,6 +50,15 @@ import {
   type ManagedBackend,
 } from './managed.js';
 
+/**
+ * Exit statuses the launch wrapper can return before `exec`: its own
+ * validation failures (64-67) plus shell execution failures (126/127). Only
+ * these, when observed before any PID marker, count as explicit startup
+ * failure evidence. Any other launcher close (for example a disconnect or a
+ * close caused by `stop()`) is not proof that the Linux backend never started.
+ */
+const WRAPPER_STARTUP_FAILURE_CODES = new Set([64, 65, 66, 67, 126, 127]);
+
 export interface CommandResult {
   code: number | null;
   stdout: string;
@@ -346,16 +355,24 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
             resolvePid(null);
           }
           options.log.error(`backend spawn failed: ${error.code ?? error.message}`);
-          resolve({ code: null, signal: null });
+          resolve({ code: null, signal: null, startupFailed: true });
         });
         child.once('close', (code, signal) => {
+          // Flush buffered output first so a PID marker in the final partial
+          // line is still recognised before the missing-marker path runs.
+          for (const line of stdoutBuffer.flush()) emit(stripAnsi(line));
+          for (const line of stderrBuffer.flush()) emit(`[stderr] ${stripAnsi(line)}`);
+          const startupFailed =
+            !pidSettled && code !== null && WRAPPER_STARTUP_FAILURE_CODES.has(code);
           if (!pidSettled) {
             pidSettled = true;
             resolvePid(null);
           }
-          for (const line of stdoutBuffer.flush()) emit(stripAnsi(line));
-          for (const line of stderrBuffer.flush()) emit(`[stderr] ${stripAnsi(line)}`);
-          resolve({ code: code ?? null, signal: signal ?? null });
+          resolve({
+            code: code ?? null,
+            signal: signal ?? null,
+            ...(startupFailed ? { startupFailed: true } : {}),
+          });
         });
       });
 

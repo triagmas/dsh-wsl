@@ -50,10 +50,22 @@ function isFallbackPort(port: number, base: number): boolean {
 export interface ExitInfo {
   code: number | null;
   signal: string | null;
+  /**
+   * Present and true only when the launcher itself gave explicit evidence that
+   * no Linux backend was started: the `wsl.exe` spawn failed, or the wrapper
+   * exited with one of its documented pre-`exec` failure statuses before it
+   * announced a PID. A launcher close on its own (including a disconnect or a
+   * close caused by `stop()`) is not such evidence.
+   */
+  startupFailed?: boolean;
 }
 
 export interface ServerHandle {
-  /** Resolves once the wrapper announced the Linux PID. */
+  /**
+   * Resolves with the Linux PID the wrapper announced, or `null` when the
+   * launcher ended without announcing one. `null` alone is not proof of a
+   * failed startup; see `ExitInfo.startupFailed`.
+   */
   pid: Promise<number | null>;
   /** Lines already emitted, so late subscribers never miss the URL line. */
   lines(): string[];
@@ -2033,35 +2045,70 @@ export class Supervisor {
       this.deps.log.debug('stop skipped: the app is attached to an external backend');
       return { status: 'gone' };
     }
-    const pid = this.serverPid;
-    const startTime = this.serverStartTime;
+    let pid = this.serverPid;
+    let startTime = this.serverStartTime;
     if (pid === null) {
       if (this.server !== null) {
-        // Spawned but no PID was observed: stopping the launcher is only a best
-        // effort request, not proof that the Linux process exited. Only an exit
-        // the launch reported BEFORE this stop was requested proves the launch
-        // failed before reaching the Linux backend. A close caused by stop() is
-        // the Windows launcher ending, so keep the handle and the proof and let
-        // Retry fail closed instead of starting a second backend beside it.
+        // Spawned but no PID was assigned yet: stopping the launcher is only a
+        // best-effort request, never proof that the Linux process exited. The
+        // Windows launcher close event is also not a Linux probe. Only explicit
+        // startup-failure evidence from the launcher itself may clear the handle
+        // without a PID; a pre-stop launcher disconnect, a close caused by stop()
+        // or an unknown launcher state keeps the handle and the proof so Retry
+        // never starts a second backend beside a possible survivor.
         this.deps.log.warn('stopping backend launcher without a verified pid');
         const handle = this.server;
         // Let an already-settled launcher exit record itself before this stop can
         // claim the close as its own.
         await Promise.resolve();
         const exitBeforeStop = this.launchExit;
-        this.launchStopRequested = true;
-        await handle.stop().catch(() => undefined);
-        if (exitBeforeStop === null) {
+        if (exitBeforeStop !== null) {
+          // A PID reported by the wrapper right before `exec` may have resolved
+          // while the start was already failing. Adopt it for the normal
+          // fail-closed probe instead of clearing the handle by launcher state
+          // alone; the recorded start time remains null, so a live process is
+          // never signalled.
+          const pending = Symbol('pending');
+          const announced = await Promise.race([handle.pid, Promise.resolve(pending)]);
+          if (typeof announced === 'number') {
+            this.deps.log.warn(
+              `launcher exited after announcing pid=${announced}; checking that pid before cleanup`,
+            );
+            this.serverPid = announced;
+            pid = announced;
+            startTime = null;
+          } else {
+            const requestStop = async (): Promise<void> => {
+              this.launchStopRequested = true;
+              await handle.stop().catch(() => undefined);
+            };
+            if (exitBeforeStop.startupFailed !== true) {
+              await requestStop();
+              this.deps.log.warn(
+                'launcher exited before a backend pid was observed without startup-failure evidence; keeping the handle and proof',
+              );
+              return {
+                status: 'unknown',
+                reason:
+                  'the backend process id was not observed and the launcher exit is not proof of a failed start',
+              };
+            }
+            await requestStop();
+            this.server = null;
+            this.launchExit = null;
+            this.launchStopRequested = false;
+            this.owned = false;
+            this.serverStartTime = null;
+            return { status: 'stopped' };
+          }
+        } else {
+          this.launchStopRequested = true;
+          await handle.stop().catch(() => undefined);
           return { status: 'unknown', reason: 'the backend process id was not observed' };
         }
-        this.server = null;
-        this.launchExit = null;
-        this.launchStopRequested = false;
-        this.owned = false;
-        this.serverStartTime = null;
-        return { status: 'stopped' };
+      } else {
+        return { status: 'gone' };
       }
-      return { status: 'gone' };
     }
 
     // The ownership proof names the port the process was launched with, which is

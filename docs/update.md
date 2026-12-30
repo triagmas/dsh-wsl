@@ -102,9 +102,13 @@ pause flag:
   signal, a surviving process after KILL, or an uncheckable process leaves the proof
   in place, reports a terminal error and starts no replacement. A missing recorded
   start time is never substituted from a later probe, and stopping a launcher whose
-  PID was never observed is only a best-effort request: unless the launch itself
-  reported an exit, the handle and proof stay and Retry does not start a second
-  backend beside it. Attached or foreign processes never receive a signal, and
+  PID was never observed is only a best-effort request: without a recorded Linux PID
+  the handle can be cleared only on explicit startup-failure evidence from the
+  launcher (a spawn failure, or the wrapper's documented pre-`exec` failure status
+  before any PID was announced). A pre-stop launcher disconnect without that
+  evidence or a close caused by `stop()` is unverified termination, so the handle and
+  proof stay and Retry does not start a second backend beside it; a PID announced
+  before the close is adopted and checked by the fail-closed probe. Attached or foreign processes never receive a signal, and
   clearing a record touches only the record naming the stopped PID;
 - recovery, health checks, hand-back and the distribution keepalive re-arm all stay
   quiet. Left running, the supervisor would read the unit stop as a lost backend and
@@ -309,8 +313,10 @@ script the owner can read in the window; going back is one copied install line.
   signal error, KILL survival, PID reuse, foreign process no-signal, matching-record
   cleanup, cold-boot persisted record on several ports, missing start time, persisted
   present→unknown repeat probe with repeated Retry, stop-induced Windows launcher close
-  without a PID, proven pre-stop failed launch without a PID, guarded signal script
-  executed against a disposable process, and gateway exit-code mapping; the unavoidable
+  without a PID, pre-stop launcher disconnect without an observed PID, explicit
+  startup-failure evidence for a failed launch, an announced PID adopted for a
+  fail-closed probe, guarded signal script executed against a disposable process, and
+  gateway exit-code mapping and startup-failure classification; the unavoidable
   `/proc` check-to-kill window is documented.
 - `tests/inspect.test.ts`, `tests/inspect-script.test.ts`, `tests/managed.test.ts`,
   `tests/dsh-locate.test.ts`, `tests/r09.test.ts` — read-only inspection, packaged

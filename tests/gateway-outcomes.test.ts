@@ -79,6 +79,52 @@ describe('gateway process probe outcomes', () => {
   });
 });
 
+describe('gateway launcher startup-failure evidence', () => {
+  const request = {
+    distro: 'Ubuntu',
+    dshPath: '/usr/local/bin/dsh',
+    port: 3080,
+    workspace: '~',
+    host: '127.0.0.1',
+    isolationRoot: '-',
+    nodePath: '/usr/bin/node',
+  } as const;
+
+  function launch(code: number | null, stdout = '') {
+    const gateway = createWslGateway({
+      log: logger(),
+      spawnImpl: (() => new ResultChild({ code, stdout })) as never,
+    });
+    const handle = gateway.startServer({ ...request });
+    return {
+      exit: handle.exited,
+      pid: handle.pid,
+    };
+  }
+
+  it('reports explicit startup failure for a wrapper pre-exec failure code without a PID', async () => {
+    const { exit, pid } = launch(65);
+    expect(await pid).toBeNull();
+    expect(await exit).toMatchObject({ code: 65, signal: null, startupFailed: true });
+  });
+
+  it('does not report explicit startup failure for a launcher disconnect without a PID', async () => {
+    const { exit, pid } = launch(1);
+    expect(await pid).toBeNull();
+    const info = await exit;
+    expect(info).toMatchObject({ code: 1, signal: null });
+    expect(info.startupFailed).not.toBe(true);
+  });
+
+  it('recognises a PID marker in the final buffered line before deciding startup failure', async () => {
+    const { exit, pid } = launch(65, '__dsh_web_shell_pid__ 4242');
+    expect(await pid).toBe(4242);
+    const info = await exit;
+    expect(info.code).toBe(65);
+    expect(info.startupFailed).not.toBe(true);
+  });
+});
+
 describe('gateway signal outcomes', () => {
   const identity = { startTime: '918273', port: 3080 };
 

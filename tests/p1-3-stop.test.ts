@@ -347,9 +347,16 @@ describe('P1-3 fail-closed stop', () => {
     }
   });
 
-  it('still treats a launch that exits before stop with no pid as a proven failed launch', async () => {
+  it('clears a failed launch that exits before stop with explicit startup-failure evidence', async () => {
     const harness = createHarness({
-      wsl: { pid: null, exitBeforeReady: { code: 127, stderr: "env: 'node': No such file or directory" } },
+      wsl: {
+        pid: null,
+        exitBeforeReady: {
+          code: 65,
+          stderr: 'wsl-web-shell: workspace directory not found',
+          startupFailed: true,
+        },
+      },
     });
     const supervisor = new Supervisor(harness.deps);
 
@@ -358,10 +365,57 @@ describe('P1-3 fail-closed stop', () => {
     expect(harness.wsl.starts).toHaveLength(1);
     expect(harness.wsl.servers[0]?.stopCalls).toBe(1);
 
-    // The launcher exited before stop() was requested, so this is a proven failed
-    // launch (the wrapper never reached a PID); a fresh Retry may start again.
+    // The wrapper failed before it could reach `exec`, and the launcher said so
+    // explicitly; a fresh Retry may start again.
     await expect(supervisor.retry()).rejects.toThrow(/exited|process id/i);
     expect(harness.wsl.starts).toHaveLength(2);
+  });
+
+  it('keeps a pre-stop launcher exit fail-closed when no PID was ever observed', async () => {
+    const harness = createHarness({
+      wsl: {
+        pid: null,
+        pidPromise: new Promise<number | null>(() => undefined),
+        exitBeforeReady: { code: null, stderr: 'wsl.exe: launcher disconnected' },
+        probe: () => backendProbe(),
+      },
+    });
+    const supervisor = new Supervisor(harness.deps);
+
+    await expect(supervisor.start()).rejects.toThrow(/could not be (checked|stopped safely)|left running/i);
+    expect(supervisor.state).toBe('ERROR');
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(harness.wsl.signals).toHaveLength(0);
+    expect(harness.wsl.servers[0]?.stopCalls).toBeGreaterThanOrEqual(1);
+
+    // A launcher disconnect without explicit startup-failure evidence is not a
+    // Linux probe: the backend may have started while its PID was unobserved.
+    await expect(supervisor.retry()).rejects.toThrow(/could not be (checked|stopped safely)|left running/i);
+    expect(supervisor.state).toBe('ERROR');
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(harness.wsl.signals).toHaveLength(0);
+  });
+
+  it('probes a PID announced while the launch was already failing instead of clearing by launcher state', async () => {
+    const harness = createHarness({
+      wsl: {
+        exitBeforeReady: { code: 1, stderr: 'launcher disconnected after exec' },
+        // The backend appears alive if it is probed; missing recorded start time
+        // must keep it fail-closed and unsignalled.
+        probe: () => backendProbe(),
+      },
+    });
+    const supervisor = new Supervisor(harness.deps);
+
+    await expect(supervisor.start()).rejects.toThrow(/could not be (checked|stopped safely)|left running/i);
+    expect(supervisor.state).toBe('ERROR');
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(harness.wsl.signals).toHaveLength(0);
+
+    await expect(supervisor.retry()).rejects.toThrow(/could not be (checked|stopped safely)|left running/i);
+    expect(supervisor.state).toBe('ERROR');
+    expect(harness.wsl.starts).toHaveLength(1);
+    expect(harness.wsl.signals).toHaveLength(0);
   });
 
   it('does not treat a Windows launcher close after stop as Linux exit proof when no pid was observed', async () => {

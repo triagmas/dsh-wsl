@@ -45,6 +45,8 @@ export class FakeServer implements ServerHandle {
   constructor(
     private readonly options: {
       pid?: number | null;
+      /** A pending/controlled PID promise, for races where no PID was observed yet. */
+      pidPromise?: Promise<number | null>;
       announceUrl?: boolean;
       urlPort?: number;
       stderr?: string;
@@ -56,7 +58,7 @@ export class FakeServer implements ServerHandle {
       exitOnStop?: ExitInfo;
     } = {},
   ) {
-    this.pid = Promise.resolve(options.pid === undefined ? BACKEND_PID : options.pid);
+    this.pid = options.pidPromise ?? Promise.resolve(options.pid === undefined ? BACKEND_PID : options.pid);
     this.exited = new Promise<ExitInfo>((resolve) => this.exitResolvers.push(resolve));
   }
 
@@ -111,7 +113,9 @@ export interface FakeWslOptions {
   failResolve?: 'dsh-missing' | null;
   failPrepare?: boolean;
   /** Simulate a backend that dies before announcing its WebUI URL. */
-  exitBeforeReady?: { code: number | null; stderr?: string };
+  exitBeforeReady?: { code: number | null; stderr?: string; startupFailed?: boolean };
+  /** Let a test hold the PID promise pending while the launcher exits. */
+  pidPromise?: Promise<number | null>;
   /** Simulate the Windows launcher closing when the supervisor calls `stop()`. */
   exitOnStop?: ExitInfo;
   /** PID reported as the listener on a port (attach verification). */
@@ -238,6 +242,7 @@ export class FakeWsl implements WslGateway {
     if (pid !== null) this.deadPids.delete(pid);
     const server = new FakeServer({
       pid,
+      pidPromise: this.options.pidPromise,
       urlPort: this.options.urlPort ?? request.port,
       announceUrl: exitBeforeReady === undefined ? this.options.announceUrl : false,
       stderr: exitBeforeReady?.stderr,
@@ -250,7 +255,11 @@ export class FakeWsl implements WslGateway {
     // Announce asynchronously, like the real process would.
     queueMicrotask(() => {
       if (exitBeforeReady !== undefined) {
-        server.exit({ code: exitBeforeReady.code, signal: null });
+        server.exit({
+          code: exitBeforeReady.code,
+          signal: null,
+          ...(exitBeforeReady.startupFailed ? { startupFailed: true } : {}),
+        });
         return;
       }
       server.announce();
