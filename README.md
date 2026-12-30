@@ -27,12 +27,21 @@ the same capabilities — in a desktop window without browser tabs or an address
 No replica UI, no patched upstream build, no duplicated chat interface.
 
 DSH WSL runs **your existing `dsh`** — the same executable an ordinary `dsh web` in a
-WSL terminal starts — and keeps its **data** in its own profile
-(`~/.local/share/wsl-web-shell`, with its own `DSH_HOME`), so sessions, projects and
-credentials of the official Windows DeepSeek Harness are never touched. Because that
-`DSH_HOME` is separate, sessions you created through the app are not shared with a
-`dsh web` you start in a terminal. Isolation can be switched off in the settings to use
-your normal `~/.dsh` data as well.
+WSL terminal starts — and keeps the backend's **data** in a separate root inside WSL
+(`~/.local/share/wsl-web-shell` by default: its own `DSH_HOME`, agents home, caches,
+temporary files and default workspace). Sessions, projects and credentials of the
+official Windows DeepSeek Harness are never touched. Because that data root is separate,
+sessions created through the app are not shared with a `dsh web` you start in a terminal.
+You can turn isolation off in Settings to use your normal `~/.dsh` data instead (the
+executable is still the one installed in the distribution); this is data isolation, not
+an OS sandbox.
+
+Normally DSH WSL starts its own `dsh web` and owns it. If a verified `dsh web` for this
+profile is already running — for example from a systemd unit started at boot — DSH WSL
+attaches to it instead: it reports the backend as external, never stops, restarts or
+updates it, and leaves the fixed port to it. When that backend disappears, the app waits
+for its launcher to bring it back and re-attaches; if it does not return, the app starts
+its own backend on the next free port beside the fixed one.
 
 > **Release status.** The current published prerelease is
 > [`v0.1.0-beta.19`](https://github.com/triagmas/dsh-wsl/releases/tag/v0.1.0-beta.19) —
@@ -49,26 +58,42 @@ your normal `~/.dsh` data as well.
 > running marker and the main process shows the toast, which opens the window on click. Only the
 > visible conversation is observed, and only while the app runs (issue #62).
 
+> **R3 candidate status — not stable-ready.** Rework #1 on `feat/r3-stabilization`
+> addresses the earlier blocking findings (owned backend survival across Quit, trusted
+> microphone consent, splash/error overlay visibility) and the attached-keepalive
+> liveness check. Rework #1 is submitted and awaits an independent Dot verdict; it has
+> not been merged, tagged or released. Packaged portable/installer runtime remains
+> **BLOCKED** by the C: profile-resolution contract (packaged launch was not run).
+> Details and evidence are in
+> [docs/evidence/r3-candidate.md](docs/evidence/r3-candidate.md). The published
+> `v0.1.0-beta.19` release below is unchanged.
+
 ## What you get
 
 **Your own WSL, your own data.** Agents, models, tools and project files stay inside
 your Linux distribution. DSH WSL never silently changes WSL, Node.js or a globally
 installed `dsh`, and it never touches the official Windows DeepSeek Harness installation
-or your projects. It does not update anything by itself: when a newer release exists it shows the
-installed and available version and the exact commands, and one button runs those same
-commands in a visible WSL console where `sudo` can ask you for your password — you watch
-it, and the app never sees the password. The console asks for it once, before it stops
-anything, and if you close the window after that the script prints the one `systemctl
-start` line you have to run yourself.
+or your projects. It has no automatic updater: when a newer release exists, the footer
+pill opens a window that names the installed and available versions and shows the exact
+commands. You can copy them into a WSL terminal, or — when the app can safely stop and
+start the backend — press **Run in WSL console** to run the same lines in a visible
+console where `sudo` asks for the password. DSH WSL never reads or stores that password.
 
 **A window that behaves like an app.**
 
 <p align="center"><img src="docs/media/tray-menu.png" width="300" alt="The tray menu: Focus window, Status, Restart WebUI, Settings, Quit"></p>
 
-Closing the window keeps the app in the tray: *Focus window*, live *Status*,
-*Restart WebUI*, *Settings*, *Quit*. The backend is supervised — if it dies, DSH WSL
-restarts it with bounded retries and shows an honest reconnecting state instead of a
-blank page.
+Closing the window keeps the app in the tray: *Focus window* (or *Open* while hidden),
+live *Status*, *Restart WebUI* (app-owned backend only; becomes *Retry* in the error
+state), *Settings…*, *Quit*. An app-owned backend is restarted after an unexpected loss
+with bounded retries (4 by default, configurable) while the window shows a reconnecting
+overlay. If recovery cannot proceed safely — the stopped process cannot be probed,
+ownership is unknown, or attempts are exhausted — the app enters the terminal error state
+with **Retry** (the tray also offers Retry); when an attached backend rejects this
+profile's session, the error includes a sign-in form for the `dsh web:` URL. An attached
+external backend is never restarted or signalled. **Quit** exits the app but leaves the
+app-owned backend running; the next start verifies and adopts it. The app never tears
+down WSL.
 
 **A thin status bar, never a second UI.** The app-owned 32 px bar shows the live
 connection state, the running DSH version and the latest GitHub release. The gear
@@ -79,18 +104,31 @@ WebUI itself is never modified.
 |---|---|
 | ![Footer bar](docs/media/footer-bar.png) | ![Settings popover](docs/media/footer-settings.png) |
 
-**A manual, honest update.** When a newer published release exists, the bar offers it.
-The window names the installed and available version, the distribution and the
-executable, and shows the commands you run yourself. Only the commands change: nothing
-is stopped, installed or written by the app. A systemd unit behind an attached backend
-is named read-only, with `sudo systemctl stop/start` for a system unit and
-`systemctl --user` for a user unit; a hand-started or app-owned backend gets the install
-line and an instruction to stop it first. pnpm gets `pnpm add -g`. When the manager,
-version or target cannot be established, no command is invented — the window says why.
-Each line has its own **Copy** button and there is **Copy all**; **Check again** runs
-the read-only inspection once more.
+**A manual, honest update.** There is no automatic update and no in-app updater. When a
+newer published release exists, the footer pill opens the update window: it shows the
+installed and available version, the distribution, the executable and the installation
+scope (`npm`/`pnpm`, user or system), plus the exact commands for the inspected
+installation. `npm` commands name the exact manager path and prefix, `pnpm` commands the
+exact global directory; an unwritable prefix gets `sudo env "PATH=$PATH"`. A systemd unit
+behind an attached backend is named read-only: `sudo systemctl stop/start <unit>` for a
+system unit and `systemctl --user` for a user unit. A hand-started or app-owned backend
+gets the install line and an instruction to stop it first. When the manager, version or
+target cannot be proven, no command is invented — the window says why.
 
-![Manual update window](docs/media/update-confirm.png)
+Each line has its own **Copy** button and there is **Copy all**; **Check again** repeats
+the read-only inspection and the release lookup. **Run in WSL console** is offered only
+for an app-owned backend, a proven absent backend, or an attached backend with a
+discovered system unit — and only when the prefix is writable; user units, hand-started
+backends, unconfirmed saved backends and unwritable prefixes stay copy-only. Pressing it
+revalidates the live target, pauses the supervisor and stops only the app-owned backend
+(an attached backend is never signalled), then runs the same lines in a visible console.
+`sudo` asks for the password once before anything is stopped. Afterwards the supervisor
+resumes and the app re-reads the exact inspected executable: success is decided by its
+version, not by the exit code. On failure the window offers the previous-version install
+line to copy — there is no automatic rollback, snapshot or journal. If the console is
+closed or interrupted, the script's start retry is best effort: without a terminal for
+`sudo` the service may stay stopped, and the printed start line must be run manually in
+a WSL terminal. Full behaviour: [docs/update.md](docs/update.md).
 
 ## Portable or Setup
 
@@ -116,21 +154,23 @@ Details, installer behaviour and CI checks: [docs/packaging.md](docs/packaging.m
 `Ubuntu`) and the DeepSeek Harness CLI `dsh` installed **by you** inside it (for example
 `npm install -g @deepseek-ai/dsh`). DSH WSL never installs a copy of its own.
 
-1. Open the
-   [v0.1.0-beta.2 release](https://github.com/triagmas/dsh-wsl/releases/tag/v0.1.0-beta.2)
-   and download `DSH-WSL-0.1.0-x64-Portable.exe` (no install) or
-   `DSH-WSL-0.1.0-x64-Setup.exe`, then verify it against the `SHA256SUMS.txt` published
-   with it. The binaries are unsigned, so SmartScreen may warn about an unknown
+1. Open the [releases page](https://github.com/triagmas/dsh-wsl/releases) — currently
+   [`v0.1.0-beta.19`](https://github.com/triagmas/dsh-wsl/releases/tag/v0.1.0-beta.19) —
+   and download `DSH-WSL-0.1.0-beta.19-x64-Portable.exe` (no install) or
+   `DSH-WSL-0.1.0-beta.19-x64-Setup.exe`, then verify it against the `SHA256SUMS.txt`
+   published with it. The binaries are unsigned, so SmartScreen may warn about an unknown
    publisher. Builds from Windows CI (`dsh-wsl-windows-x64` artifact) are development
    artifacts for testing unreleased commits, not a substitute for the published files.
+   There is no stable release yet; every tag is a prerelease.
 2. Start DSH WSL. The orbital splash shows the real startup stages: WSL check,
    locating your `dsh`, backend start, token exchange.
 3. The official WebUI appears as soon as the backend is ready. Change the
    distribution, port or isolation mode from the gear if needed.
 4. When a new DeepSeek Harness release is published, use the pill in the status bar.
-   The window names the executable, the npm prefix and the versions; copy the commands
-   and run them in a WSL terminal, then press **Check again**. DSH WSL itself changes
-   nothing.
+   The window names the installation manager/scope, executable and versions; copy the
+   commands and run them in a WSL terminal, or press **Run in WSL console** when offered,
+   then press **Check again**. DSH WSL has no automatic updater and never changes DSH
+   without your action.
 
 ## Documentation
 
@@ -150,11 +190,16 @@ Details, installer behaviour and CI checks: [docs/packaging.md](docs/packaging.m
 
 CI runs typecheck, lint, unit tests (source-invariant and Electron-free logic), render
 smoke tests of the app-owned surfaces, a real-screen paint probe and the Windows
-packaging job that installs, launches and uninstalls both variants. Real acceptance
-runs on a live Windows 11 + Ubuntu WSL2 machine are recorded in
-[docs/evidence/r02.md](docs/evidence/r02.md), [docs/evidence/r09.md](docs/evidence/r09.md)
-and [docs/evidence/r091.md](docs/evidence/r091.md). Source-level green checks are never
-presented as a substitute for those runs.
+packaging job. That job builds both variants from one commit, runs the profile probe on
+both and silently installs and uninstalls only the Setup variant; it does not run the
+Portable or installer GUI. Evidence records are split by what was actually run: the
+older pre-rename real-host run is in [docs/evidence/r02.md](docs/evidence/r02.md), while
+[docs/evidence/r09.md](docs/evidence/r09.md) and
+[docs/evidence/r091.md](docs/evidence/r091.md) contain source, headless and paint-probe
+evidence only (no real WSL or owner-desktop run). Current-candidate evidence, including
+the native Windows/WSL2 acceptance and its limits, is in
+[docs/evidence/r3-candidate.md](docs/evidence/r3-candidate.md). Source-level green checks
+are never presented as a substitute for real host runs.
 
 ## License
 

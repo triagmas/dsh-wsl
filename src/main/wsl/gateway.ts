@@ -2,6 +2,7 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import type {
   WslGateway,
+  KeepaliveSession,
   ServerHandle,
   StartServerRequest,
   ExitInfo,
@@ -9,6 +10,14 @@ import type {
 } from '../core/supervisor.js';
 import { parseSharedDshReport } from '../core/dsh-locate.js';
 import { ShellError } from '../core/supervisor.js';
+import {
+  encodeHelperRequest,
+  HELPER_MODE_ENV,
+  HELPER_REQUEST_ENV,
+  HELPER_STOP_COMMAND,
+  HELPER_USER_DATA_ENV,
+  type HelperRequest,
+} from './detached-helper.js';
 import type { Logger } from '../core/logger.js';
 import type { ProcessProbeOutcome, SignalOutcome } from './output.js';
 import { parseDshVersion } from '../core/versions.js';
@@ -35,6 +44,8 @@ import {
   buildFindKeepaliveArgs,
   buildFindPortOwnerArgs,
   buildKeepaliveArgs,
+  buildKeepaliveProbeArgs,
+  KEEPALIVE_PID_MARKER,
   buildProbeProcessArgs,
   buildResolveRuntimeArgs,
   buildSignalArgs,
@@ -71,10 +82,24 @@ export interface CommandResult {
   stderrTruncated?: boolean;
 }
 
+export interface DetachedLauncherConfig {
+  /** GUI Electron executable used for the detached helper. */
+  execPath?: string;
+  /** Arguments before the helper payload (app root in dev, empty when packaged). */
+  argsPrefix?: string[];
+  /** The app's userData directory, so a helper never touches another profile. */
+  userData?: string;
+}
+
 export interface WslGatewayOptions {
   log: Logger;
   wslExe?: string;
   spawnImpl?: typeof spawn;
+  /**
+   * GUI helper used to own app-owned `wsl.exe` children across Tray Quit.
+   * Production passes the current Electron executable and its app path.
+   */
+  detachedLauncher?: DetachedLauncherConfig;
   /**
    * How long a killed WSL command gets to report its own exit; tests lower it so
    * the timeout path does not wait the production grace period.
@@ -181,6 +206,46 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
   const spawnImpl = options.spawnImpl ?? spawn;
   const terminationGraceMs = options.timeouts?.terminationGraceMs ?? TERMINATION_GRACE_MS;
   const keepaliveAliveMs = options.timeouts?.keepaliveAliveMs ?? KEEPALIVE_ALIVE_MS;
+  const helperExecPath = options.detachedLauncher?.execPath ?? process.execPath;
+  const helperArgsPrefix = options.detachedLauncher?.argsPrefix ?? [];
+  const helperUserData = options.detachedLauncher?.userData;
+
+  /**
+   * Spawn the detached GUI helper that owns one hidden `wsl.exe` child.
+   *
+   * The helper is a GUI Electron process, so `detached: true` on it cannot open
+   * a console. The console child itself is spawned by the helper without
+   * `detached` and with `windowsHide`, preserving CREATE_NO_WINDOW.
+   */
+  const spawnHelper = (request: HelperRequest): ChildProcessWithoutNullStreams => {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      WSL_UTF8: '1',
+      [HELPER_MODE_ENV]: '1',
+      [HELPER_REQUEST_ENV]: encodeHelperRequest(request),
+    };
+    if (helperUserData !== undefined) env[HELPER_USER_DATA_ENV] = helperUserData;
+    return spawnImpl(helperExecPath, helperArgsPrefix, {
+      windowsHide: true,
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+    }) as unknown as ChildProcessWithoutNullStreams;
+  };
+
+  const stopHelper = (child: ChildProcessWithoutNullStreams): void => {
+    try {
+      child.stdin.write(`${HELPER_STOP_COMMAND}\n`);
+      child.stdin.end();
+    } catch {
+      // The helper may already be gone; the fallback kill still applies.
+    }
+    try {
+      child.kill();
+    } catch {
+      // A failing kill is not proof of exit; the caller only uses this during cleanup.
+    }
+  };
 
   const run = (args: string[], timeoutMs: number): Promise<CommandResult> =>
     new Promise((resolve, reject) => {
@@ -369,11 +434,7 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
     startServer(request: StartServerRequest): ServerHandle {
       const argv = buildStartServerArgs(request);
       options.log.info(`starting backend: ${argv.slice(0, 4).join(' ')} (port=${request.port})`);
-      const child = spawnImpl(wslExe, argv, {
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, WSL_UTF8: '1' },
-      }) as unknown as ChildProcessWithoutNullStreams;
+      const child = spawnHelper({ kind: 'launcher', wslExe, argv });
 
       // Node also emits `error` for an already-spawned child (for example a
       // failed kill). Only a child that never got a PID is a confirmed spawn
@@ -482,6 +543,11 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         });
       });
 
+      // Keep the helper out of the parent's event loop. It stays alive after
+      // Tray Quit because it was spawned detached; parent exit closes the pipes
+      // and the helper keeps draining the hidden WSL child.
+      child.unref();
+
       return {
         pid: pidPromise,
         lines: () => {
@@ -499,11 +565,39 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         },
         exited,
         async stop() {
-          // Terminates the Windows launcher; the Linux backend process is not
-          // proven exited by this call or by the launcher's later close event.
+          // Ask the helper to terminate its hidden WSL launcher. The Linux
+          // backend process is not proven exited by this call or by the
+          // launcher's later close event.
           if (child.exitCode !== null || child.signalCode !== null) return;
-          child.kill();
-          await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3_000))]);
+          try {
+            child.stdin.write(`${HELPER_STOP_COMMAND}\n`);
+            child.stdin.end();
+          } catch {
+            // Fall through to the bounded wait and kill fallback below.
+          }
+          let timedOut = false;
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([
+              exited,
+              new Promise<void>((resolve) => {
+                timer = setTimeout(() => {
+                  timedOut = true;
+                  resolve();
+                }, 3_000);
+                timer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+          if (timedOut) {
+            try {
+              child.kill();
+            } catch {
+              // Best effort only; the launcher close is still awaited by the caller.
+            }
+          }
         },
         stderrTail: () => stderrTail.toString(),
       };
@@ -625,62 +719,109 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
       return Number.isInteger(pid) && pid > 1 ? pid : null;
     },
 
-    async ensureKeepalive(distro: string, nodePath: string | null): Promise<number | null> {
+    async ensureKeepalive(distro: string, nodePath: string | null): Promise<KeepaliveSession | null> {
       if (nodePath !== null) {
         try {
           const found = await run(buildFindKeepaliveArgs(distro, nodePath), 10_000);
           const pid = Number(found.stdout.trim());
           if (found.code === 0 && Number.isInteger(pid) && pid > 1) {
-            options.log.debug(`distribution keepalive already running (pid=${pid})`);
-            return pid;
+            options.log.debug(`distribution keepalive already running (linuxPid=${pid})`);
+            return { linuxPid: pid, windowsPid: null };
           }
         } catch {
           // An unusable runtime must not stop the keepalive: the session below
           // is the part that matters, and a duplicate one is harmless.
         }
       }
+      let child: ChildProcessWithoutNullStreams | null = null;
       try {
-        const child = spawnImpl(wslExe, buildKeepaliveArgs(distro), {
-          windowsHide: true,
-          stdio: 'ignore',
-        });
-        // Deliberately not `detached`. On Windows `detached` maps to
-        // DETACHED_PROCESS, which defeats CREATE_NO_WINDOW: the console program
-        // then allocates its own console and the default terminal application
-        // opens a visible window for it. The owner closed exactly that window on
-        // 2026-11-14, which killed the only client holding the distribution open;
-        // WSL2 powered the distro off ten seconds later and took the backend, and
-        // the WebUI session with it. A child outlives this process without
-        // `detached`; `unref()` is what keeps it out of our event loop.
-        //
-        // A failed creation (a missing wsl.exe, for example) arrives as an
-        // asynchronous `error` event. Without a listener Node treats it as an
-        // uncaught exception, and the app's fatal handler would exit over a
+        const argv = buildKeepaliveArgs(distro);
+        const helper = spawnHelper({ kind: 'keepalive', wslExe, argv });
+        child = helper;
+        const pid = helper.pid ?? null;
+        if (pid === null) {
+          options.log.warn('could not hold the distribution open: helper reported no process id');
+          return null;
+        }
+        // A failed creation (a missing helper or wsl.exe, for example) arrives
+        // as an asynchronous `error` event. Without a listener Node treats it as
+        // an uncaught exception, and the app's fatal handler would exit over a
         // best-effort keepalive.
-        child.on('error', (error: unknown) => {
+        helper.on('error', (error: unknown) => {
           options.log.warn(`could not hold the distribution open: ${describeError(error)}`);
         });
-        child.unref();
-        const pid = child.pid ?? null;
-        if (pid === null) {
-          options.log.warn('could not hold the distribution open: wsl.exe reported no process id');
+        const linuxPid = await new Promise<number | null>((resolve) => {
+          let buffer = '';
+          let settled = false;
+          const finish = (value: number | null): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            helper.stdout.off('data', onData);
+            helper.off('close', onClose);
+            resolve(value);
+          };
+          const onData = (chunk: Buffer | string): void => {
+            buffer += chunk.toString();
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              const cleaned = stripAnsi(line).trim();
+              const match = /^(\S+) (\d+)$/.exec(cleaned);
+              if (match !== null && match[1] === KEEPALIVE_PID_MARKER) {
+                const found = Number(match[2]);
+                if (Number.isInteger(found) && found > 1 && found <= 4_194_304) {
+                  finish(found);
+                  return;
+                }
+              }
+            }
+          };
+          const onClose = (): void => finish(null);
+          const timer = setTimeout(() => finish(null), keepaliveAliveMs);
+          helper.stdout.on('data', onData);
+          helper.once('close', onClose);
+        });
+        if (linuxPid === null) {
+          stopHelper(child);
+          options.log.warn('the distribution keepalive did not announce its Linux process; reaped its helper');
           return null;
         }
         if (!(await staysAlive(child, keepaliveAliveMs))) {
+          stopHelper(child);
           options.log.warn('the distribution keepalive exited immediately; the backend may be powered off');
           return null;
         }
+        // Keep draining any late output so a broken parent pipe can never block
+        // the keepalive's hidden WSL client.
+        child.stdout.resume();
+        child.stderr.resume();
         child.on('exit', (code, signal) => {
           options.log.warn(
-            `the distribution keepalive exited (code=${code ?? 'null'}, signal=${signal ?? 'null'}); ` +
+            `the distribution keepalive exited (linuxPid=${linuxPid}, code=${code ?? 'null'}, signal=${signal ?? 'null'}); ` +
               'WSL2 powers a distribution off about ten seconds after its last client exits',
           );
         });
-        options.log.info('holding the WSL distribution open while its backend runs outside the app');
-        return pid;
+        child.unref();
+        options.log.info(
+          `holding the WSL distribution open while its backend runs outside the app (linuxPid=${linuxPid}, windowsPid=${pid})`,
+        );
+        return { linuxPid, windowsPid: pid };
       } catch (error) {
+        if (child !== null) stopHelper(child);
         options.log.warn(`could not hold the distribution open: ${describeError(error)}`);
         return null;
+      }
+    },
+
+    async isKeepaliveAlive(distro: string, nodePath: string | null, linuxPid: number): Promise<boolean> {
+      if (nodePath === null) return false;
+      try {
+        const result = await run(buildKeepaliveProbeArgs(distro, nodePath, linuxPid), 10_000);
+        return result.code === 0 && Number(result.stdout.trim()) === linuxPid;
+      } catch (error) {
+        options.log.debug(`keepalive probe failed: ${describeError(error)}`);
+        return false;
       }
     },
 

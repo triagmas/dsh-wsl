@@ -1,11 +1,20 @@
 name: CI
 
 on:
+  # Feature branches are checked once through their pull request; the previous
+  # push + pull_request pair ran every gate twice and uploaded the same artifacts
+  # twice. A manual run may still request artifacts explicitly.
   push:
-    branches: [main, 'feat/**']
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      upload_artifacts:
+        description: 'Upload CI artifacts (manual runs only; automatic runs never upload)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -65,7 +74,7 @@ jobs:
         run: npm run paint:probe:xvfb
 
       - name: Upload paint probe screenshots
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.upload_artifacts == true
         uses: actions/upload-artifact@v4
         with:
           name: linux-paint-probe
@@ -73,6 +82,7 @@ jobs:
           retention-days: 7
 
       - name: Upload build output
+        if: github.event_name == 'workflow_dispatch' && inputs.upload_artifacts == true
         uses: actions/upload-artifact@v4
         with:
           name: dist-linux-build
@@ -101,7 +111,7 @@ jobs:
         run: npm run paint:probe -- --out paint-probe
 
       - name: Upload paint probe screenshots
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.upload_artifacts == true
         uses: actions/upload-artifact@v4
         with:
           name: windows-paint-probe
@@ -291,6 +301,7 @@ jobs:
             Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Upload Windows packages
+        if: github.event_name == 'workflow_dispatch' && inputs.upload_artifacts == true
         uses: actions/upload-artifact@v4
         with:
           name: dsh-wsl-windows-x64

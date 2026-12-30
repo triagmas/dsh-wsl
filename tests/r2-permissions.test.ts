@@ -273,6 +273,94 @@ describe('R2 permission policy', () => {
     ).toBe(true);
   });
 
+  it('accepts exactly one trailing slash in Chromium origin serializations and nothing looser', () => {
+    const slashContext = (overrides: Partial<PermissionContext> = {}): PermissionContext =>
+      context({
+        details: {
+          isMainFrame: true,
+          requestingUrl: `${ORIGIN}/`,
+          securityOrigin: `${ORIGIN}/`,
+          mediaTypes: ['audio'],
+        },
+        requestingOrigin: `${ORIGIN}/`,
+        ...overrides,
+      });
+    // Shape observed from the real Electron permission handlers.
+    expect(microphoneRequestEligible(slashContext() as never)).toBe(true);
+    expect(decidePermission(slashContext() as never)).toBe(true);
+    expect(decidePermission(slashContext({ requestingOrigin: null }) as never)).toBe(true);
+    expect(decidePermission(slashContext({ userConsent: false }) as never)).toBe(false);
+    expect(
+      decidePermission(
+        context({
+          details: {
+            isMainFrame: true,
+            requestingUrl: `${ORIGIN}/`,
+            securityOrigin: `${ORIGIN}/`,
+            embeddingOrigin: `${ORIGIN}/`,
+            mediaTypes: ['audio'],
+          },
+        }) as never,
+      ),
+    ).toBe(true);
+
+    const rejected = [
+      `${ORIGIN}//`,
+      `${ORIGIN}/path`,
+      `${ORIGIN}/?x=1`,
+      `${ORIGIN}/#x`,
+      `${ORIGIN}/ `,
+      'http://localhost:3080/',
+      'http://127.0.0.1:3081/',
+      'https://127.0.0.1:3080/',
+      'http://127.0.0.1:3080.evil/',
+      'http://127.0.0.1:3080@evil.example/',
+    ];
+    for (const origin of rejected) {
+      expect(
+        decidePermission(
+          slashContext({
+            requestingOrigin: origin,
+            details: {
+              isMainFrame: true,
+              requestingUrl: `${ORIGIN}/`,
+              securityOrigin: `${ORIGIN}/`,
+              mediaTypes: ['audio'],
+            },
+          }) as never,
+        ),
+        `requestingOrigin=${origin}`,
+      ).toBe(false);
+      expect(
+        decidePermission(
+          context({
+            details: {
+              isMainFrame: true,
+              requestingUrl: `${ORIGIN}/`,
+              securityOrigin: origin,
+              mediaTypes: ['audio'],
+            },
+          }) as never,
+        ),
+        `securityOrigin=${origin}`,
+      ).toBe(false);
+      expect(
+        decidePermission(
+          context({
+            details: {
+              isMainFrame: true,
+              requestingUrl: `${ORIGIN}/`,
+              securityOrigin: `${ORIGIN}/`,
+              embeddingOrigin: origin,
+              mediaTypes: ['audio'],
+            },
+          }) as never,
+        ),
+        `embeddingOrigin=${origin}`,
+      ).toBe(false);
+    }
+  });
+
   it('binds both Electron handlers to the current backend view and active origin', () => {
     const windows = readFileSync(new URL('../src/main/electron/windows.ts', import.meta.url), 'utf8');
     expect(windows).toContain('private permissionAllowed(');

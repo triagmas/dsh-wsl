@@ -33,6 +33,13 @@ import { createFileRegistry } from './core/registry.js';
 import { ShellError, Supervisor } from './core/supervisor.js';
 import { buildOrigin } from './backend/urls.js';
 import { createWslGateway } from './wsl/gateway.js';
+import {
+  decodeHelperRequest,
+  HELPER_MODE_ENV,
+  HELPER_REQUEST_ENV,
+  HELPER_USER_DATA_ENV,
+  runDetachedHelper,
+} from './wsl/detached-helper.js';
 import { decideReadyVisibility, decideTrayOpen, shouldActivateSplash } from './core/visibility.js';
 import { createConfigStore } from './electron/config-store.js';
 import { createWebClient } from './electron/web-client.js';
@@ -54,54 +61,72 @@ import type {
  * the versions cache. Changing it would silently orphan the user's settings and
  * port choice, so the path is pinned here, before anything reads `userData`.
  */
-app.setName(APP_DISPLAY_NAME);
-app.setPath('userData', join(app.getPath('appData'), PROFILE_DIRECTORY));
-
-/**
- * Profile self-test (issue #14).
- *
- * Proves on a packaged build — portable and installed — that the rename did not
- * move the profile: the recorded `userData` must still point at
- * `%APPDATA%\wsl-web-shell`, where the user's config and logs live.
- *
- *   DSH WSL.exe --profile-probe=<file.json>
- */
-const PROFILE_PROBE_PREFIX = '--profile-probe=';
-const profileProbeArg = process.argv.find((argument) => argument.startsWith(PROFILE_PROBE_PREFIX));
-
-if (profileProbeArg !== undefined) {
-  const target = profileProbeArg.slice(PROFILE_PROBE_PREFIX.length);
-  try {
-    writeFileSync(
-      target,
-      `${JSON.stringify(
-        {
-          name: app.getName(),
-          version: app.getVersion(),
-          packaged: app.isPackaged,
-          execPath: process.execPath,
-          appData: app.getPath('appData'),
-          userData: app.getPath('userData'),
-          configPath: join(app.getPath('userData'), 'config.json'),
-        },
-        null,
-        2,
-      )}\n`,
-      'utf8',
-    );
-    app.exit(0);
-  } catch {
-    app.exit(1);
+if (process.env[HELPER_MODE_ENV] === '1') {
+  // Detached helper mode: a GUI Electron process that owns one hidden wsl.exe
+  // child across Tray Quit. It must not acquire the single-instance lock, show
+  // any window or fall through to a different profile before the request is
+  // decoded.
+  const helperUserData = process.env[HELPER_USER_DATA_ENV];
+  if (helperUserData !== undefined && helperUserData !== '') {
+    app.setPath('userData', helperUserData);
   }
-} else if (!app.requestSingleInstanceLock()) {
-  app.quit();
+  const request = decodeHelperRequest(process.env[HELPER_REQUEST_ENV]);
+  if (request === null) {
+    process.stderr.write('wsl-web-shell: invalid detached helper request\n');
+    process.exit(127);
+  } else {
+    runDetachedHelper(request);
+  }
 } else {
-  void bootstrap().catch((error: unknown) => {
-    // A failure before the logger exists must still be visible and fatal.
-    const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-    process.stderr.write(`wsl-web-shell: fatal startup error: ${message}\n`);
-    app.exit(1);
-  });
+  app.setName(APP_DISPLAY_NAME);
+  app.setPath('userData', join(app.getPath('appData'), PROFILE_DIRECTORY));
+
+  /**
+   * Profile self-test (issue #14).
+   *
+   * Proves on a packaged build — portable and installed — that the rename did not
+   * move the profile: the recorded `userData` must still point at
+   * `%APPDATA%\wsl-web-shell`, where the user's config and logs live.
+   *
+   *   DSH WSL.exe --profile-probe=<file.json>
+   */
+  const PROFILE_PROBE_PREFIX = '--profile-probe=';
+  const profileProbeArg = process.argv.find((argument) => argument.startsWith(PROFILE_PROBE_PREFIX));
+
+  if (profileProbeArg !== undefined) {
+    const target = profileProbeArg.slice(PROFILE_PROBE_PREFIX.length);
+    try {
+      writeFileSync(
+        target,
+        `${JSON.stringify(
+          {
+            name: app.getName(),
+            version: app.getVersion(),
+            packaged: app.isPackaged,
+            execPath: process.execPath,
+            appData: app.getPath('appData'),
+            userData: app.getPath('userData'),
+            configPath: join(app.getPath('userData'), 'config.json'),
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+      app.exit(0);
+    } catch {
+      app.exit(1);
+    }
+  } else if (!app.requestSingleInstanceLock()) {
+    app.quit();
+  } else {
+    void bootstrap().catch((error: unknown) => {
+      // A failure before the logger exists must still be visible and fatal.
+      const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      process.stderr.write(`wsl-web-shell: fatal startup error: ${message}\n`);
+      app.exit(1);
+    });
+  }
 }
 
 async function bootstrap(): Promise<void> {
@@ -221,7 +246,14 @@ async function bootstrap(): Promise<void> {
   // Electron sessions only exist after `app.whenReady()`, so the session is
   // resolved lazily and configured in `whenReady` below.
   const web = createWebClient(() => windows.configureSession(), log);
-  const wsl = createWslGateway({ log });
+  const wsl = createWslGateway({
+    log,
+    detachedLauncher: {
+      execPath: process.execPath,
+      argsPrefix: app.isPackaged ? [] : [app.getAppPath()],
+      userData,
+    },
+  });
 
   /** Footer payload; installed comes from the running status, upstream from cache. */
   function versionSnapshot(): VersionSnapshot {
@@ -420,8 +452,11 @@ async function bootstrap(): Promise<void> {
       }
       case 'RECOVERING':
       case 'ERROR':
-        // Never steal focus with the always-on-top overlay while hidden.
-        windows.showSplash({ activate: shouldActivateSplash(windows.isMainVisible()) });
+        // First launch and an open window show the terminal error; an app the
+        // user explicitly hid in the tray never steals focus with the overlay.
+        windows.showSplash({
+          activate: shouldActivateSplash({ mainVisible: windows.isMainVisible(), everShown }),
+        });
         break;
       case 'HIDDEN_IN_TRAY':
         windows.closeSplash();

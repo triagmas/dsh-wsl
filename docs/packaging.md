@@ -7,12 +7,12 @@ files live.
 | | `DSH-WSL-<version>-x64-Portable.exe` | `DSH-WSL-<version>-x64-Setup.exe` |
 |---|---|---|
 | Installation | none — double-click to run | ordinary Windows setup wizard |
-| Admin rights | none | none (per-user install by default) |
+| Admin rights | none | none (per-user install only) |
 | Install location | temporary folder, re-extracted on every start | `%LOCALAPPDATA%\Programs\DSH WSL` (changeable in the wizard) |
 | Start menu / desktop | not created | optional desktop shortcut, Start-menu entry |
 | Installed Apps entry | none | `DSH WSL <version>`, standard uninstall |
 | Uninstall | delete the EXE | Uninstall from Installed Apps or the Start-menu entry |
-| Relaunch after an in-app DSH update | restarts the Portable EXE | restarts the installed EXE |
+| App self-update | none — install a newer build manually | none — install a newer build manually |
 
 Both packages use the same `appId` (`com.triagmas.wslwebshell`). The id was kept stable
 across the rename so the application identity and the profile stay the same.
@@ -24,7 +24,7 @@ installation may have to be uninstalled manually.
 ## Installer behaviour
 
 - **Offline**, assisted (not one-click) NSIS installer: no download at install time.
-- **Per-user** by default, no elevation (`perMachine: false`, `allowElevation: false`).
+- **Per-user only**, no elevation (`perMachine: false`, `allowElevation: false`).
 - Creates a Start-menu entry, an optional desktop shortcut and an entry in
   **Settings → Apps → Installed apps**.
 - `deleteAppDataOnUninstall: false`: the uninstaller removes only the installation
@@ -39,15 +39,15 @@ Both variants use the **same profile directory** `%APPDATA%\wsl-web-shell` and t
 same isolated data directory inside WSL and the same `dsh` installation, so the
 settings and the installed DeepSeek Harness version are the same whichever you
 start. (This is about the two files of one release, not about sharing data with a
-globally installed `dsh` or with the official Windows DeepSeek Harness: the
-isolated `DSH_HOME` starts empty.) Running both under one Windows account therefore
+globally installed `dsh` or with the official Windows DeepSeek Harness: on a fresh data
+root the isolated `DSH_HOME` starts empty.) Running both under one Windows account therefore
 shares settings, logs, the owned-backend registry and the installed DSH version;
 only one instance can run at a time.
 
 The product was renamed from "WSL Web Shell" to "DSH WSL" in issue #14. The profile
 directory keeps its original name on purpose: it holds the user's `config.json`,
-logs, `owned-server.json` and `versions-cache.json`, so renaming it would silently
-orphan that data. The Windows CI job proves the
+logs, `owned-server.json`, `external-backend.json` and `versions-cache.json`, so renaming
+it would silently orphan that data. The Windows CI job proves the
 continuity on both packages with `--profile-probe`.
 
 ## Building
@@ -71,15 +71,15 @@ The `windows-package` job builds both artifacts from one `npm run dist` and then
    each at least 50 MB (no `Select-Object -First 1`, no ambiguous glob),
 2. writes `SHA256SUMS.txt` with both hashes and records names, sizes and hashes in
    the job summary,
-4. proves that a pre-existing `%APPDATA%\wsl-web-shell` (config + logs) is still the
+3. proves that a pre-existing `%APPDATA%\wsl-web-shell` (config + logs) is still the
    live profile for the portable build and that no `%APPDATA%\DSH WSL` appears,
-5. silently installs the Setup EXE into a temporary per-user directory and checks the
+4. silently installs the Setup EXE into a temporary per-user directory and checks the
    installed files, the single uninstaller, the Start-menu shortcut and the
    Installed Apps entry,
-6. runs the profile probe from the installed build,
-7. uninstalls and asserts the installation directory, shortcut and uninstall entry
+5. runs the profile probe from the installed build,
+6. uninstalls and asserts the installation directory, shortcut and uninstall entry
    are gone while the legacy profile and its files survive,
-8. uploads both EXEs and `SHA256SUMS.txt` in one artifact.
+7. uploads both EXEs and `SHA256SUMS.txt` in one artifact.
 
 ## Probes
 
@@ -98,7 +98,8 @@ backend. It does not start, stop or update anything.
 ## Artifact provenance
 
 Locally built artifacts are byte-different (packager metadata), so a SHA-256 is only
-meaningful together with its source commit and CI run. Pinned acceptance artifacts,
-their commits and their digests are recorded in
-[evidence/r02.md](evidence/r02.md), [evidence/r09.md](evidence/r09.md) and
-[evidence/r091.md](evidence/r091.md).
+meaningful together with its source commit and CI run. Historical host/source evidence
+is recorded in [evidence/r02.md](evidence/r02.md), [evidence/r09.md](evidence/r09.md) and
+[evidence/r091.md](evidence/r091.md); `r09` and `r091` are source/headless/paint-probe
+records, not real WSL or owner-desktop runs. Current-candidate evidence is in
+[evidence/r3-candidate.md](evidence/r3-candidate.md).

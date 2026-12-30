@@ -27,17 +27,17 @@ import type { UpdateBackendIdentity } from './update-target.js';
 const FALLBACK_PORT_WINDOW = 8;
 
 /**
- * Is this Windows pid still running?
+ * Is the detached Windows helper process still running?
  *
- * Signal 0 performs the existence check without delivering anything. It is the
- * only cheap liveness probe for a process the app created but does not reap.
+ * Only ever called with the Windows helper PID, and only when no Linux runtime
+ * is available to probe the keepalive inside WSL. A Linux keepalive PID must
+ * never be checked with a Windows process lookup.
  */
-function isProcessAlive(pid: number): boolean {
+function isWindowsHelperAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    // EPERM means the process exists but belongs to another user.
     return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
@@ -145,10 +145,16 @@ export interface WslGateway {
    *
    * Left behind on quit on purpose: WSL2 powers a distribution off
    * about ten seconds after its last client exits, so a session owned by this
-   * process would take the owner's backend down with the app. Returns the PID of
-   * the session in use, or `null` when none could be kept.
+   * process would take the owner's backend down with the app. Returns the Linux
+   * and Windows identities of the session in use, or `null` when none could be
+   * kept. Only a marked candidate-owned keepalive is reused.
    */
-  ensureKeepalive(distro: string, nodePath: string | null): Promise<number | null>;
+  ensureKeepalive(distro: string, nodePath: string | null): Promise<KeepaliveSession | null>;
+  /**
+   * Check whether one exact Linux keepalive PID still exists inside the
+   * distribution. Never called with a Windows PID.
+   */
+  isKeepaliveAlive(distro: string, nodePath: string | null, linuxPid: number): Promise<boolean>;
   /** `dsh --version` of the selected executable; `null` when it cannot be read. */
   dshVersion(distro: string, dshPath: string, nodePath: string | null): Promise<string | null>;
   /** Read-only provenance of the installation the launcher runs (issue #17). */
@@ -267,9 +273,25 @@ export interface SupervisorDeps {
   discoveryPollMs?: number;
   /**
    * Liveness of a keepalive session. Tests inject it; production checks the
-   * Windows pid the app created.
+   * Linux PID inside the distribution. The hook receives the Linux PID and the
+   * Windows helper PID (or null when a previously armed session was reused) so
+   * a test can prove both domains are kept apart.
    */
-  keepaliveAlive?(pid: number): boolean;
+  keepaliveAlive?(linuxPid: number, windowsPid: number | null): boolean | Promise<boolean>;
+}
+
+/**
+ * Identity of a keepalive session in both PID domains.
+ *
+ * `linuxPid` is the sleep inside the distribution, the identity a liveness
+ * check must use. `windowsPid` is the detached helper process this run created,
+ * or null when an already-armed candidate keepalive was found and reused. These
+ * numbers are never interchangeable: a Windows process may happen to carry the
+ * same numeric value as a dead Linux keepalive.
+ */
+export interface KeepaliveSession {
+  linuxPid: number;
+  windowsPid: number | null;
 }
 
 export type ShellErrorCode =
@@ -360,14 +382,13 @@ export class Supervisor {
   private attachedUnit: { scope: 'system' | 'user'; name: string } | null = null;
 
   /**
-   * Windows pid of the session holding the distribution open while attached.
+   * Session holding the distribution open while attached, in both PID domains.
    *
-   * A linux-level check would need another `wsl.exe` run on every tick, so the
-   * app watches the process it created instead. When that session dies the
-   * distribution powers off about ten seconds later, taking the owner's backend
-   * with it - the exact chain that ended two WebUI sessions on 2026-11-14.
+   * Liveness is always proven inside WSL for `linuxPid`; the numeric value is
+   * never looked up among Windows processes. `windowsPid` is recorded only as
+   * the helper identity of a session this run created.
    */
-  private keepalivePid: number | null = null;
+  private keepaliveSession: KeepaliveSession | null = null;
 
   /**
    * A console update owns the backend right now.
@@ -1744,12 +1765,42 @@ export class Supervisor {
   private async ensureDistroKeepalive(): Promise<void> {
     const nodePath = this.runtime?.nodePath ?? null;
     try {
-      const pid = await this.deps.wsl.ensureKeepalive(this.distro(), nodePath);
-      this.keepalivePid = pid;
-      if (pid !== null) this.deps.log.info(`the distribution is kept open while attached (keepalive pid=${pid})`);
+      const session = await this.deps.wsl.ensureKeepalive(this.distro(), nodePath);
+      this.keepaliveSession = session;
+      if (session !== null) {
+        this.deps.log.info(
+          `the distribution is kept open while attached (linuxPid=${session.linuxPid}, windowsPid=${session.windowsPid ?? 'none'})`,
+        );
+      }
     } catch (error) {
-      this.keepalivePid = null;
+      this.keepaliveSession = null;
       this.deps.log.warn(`could not keep the distribution open: ${describe(error)}`);
+    }
+  }
+
+  /** Check a keepalive session in the Linux PID domain, never by numeric luck. */
+  private async keepaliveAlive(session: KeepaliveSession): Promise<boolean> {
+    const hook = this.deps.keepaliveAlive;
+    if (hook !== undefined) {
+      try {
+        return await hook(session.linuxPid, session.windowsPid);
+      } catch (error) {
+        this.deps.log.warn(`could not check the keepalive session: ${describe(error)}`);
+        return false;
+      }
+    }
+    const nodePath = this.runtime?.nodePath ?? null;
+    if (nodePath === null && session.windowsPid !== null) {
+      // Without a Linux runtime the only remaining identity is the Windows
+      // helper that exits with its keepalive child; this is a Windows-domain
+      // check of the Windows PID, never a Windows lookup of the Linux PID.
+      return isWindowsHelperAlive(session.windowsPid);
+    }
+    try {
+      return await this.deps.wsl.isKeepaliveAlive(this.distro(), nodePath, session.linuxPid);
+    } catch (error) {
+      this.deps.log.warn(`could not check the keepalive session: ${describe(error)}`);
+      return false;
     }
   }
 
@@ -1758,15 +1809,18 @@ export class Supervisor {
    *
    * Leaving the distribution without a client is not a slow degradation: WSL2
    * powers it off within about ten seconds, which stops the owner's backend and
-   * drops the WebUI. Re-arming the session is cheap and invisible; a failure here
-   * is logged and retried on the next healthy tick rather than escalated.
+   * drops the WebUI. The Linux PID is checked inside WSL; a coincidentally live
+   * Windows process with the same number must never mask a dead keepalive.
+   * Re-arming is cheap and invisible; a failure here is logged and retried on
+   * the next healthy tick rather than escalated.
    */
   private async repairDistroKeepalive(): Promise<void> {
     if (!this.attached || this.pausedForUpdate) return;
-    const alive = this.deps.keepaliveAlive ?? isProcessAlive;
-    if (this.keepalivePid !== null && alive(this.keepalivePid)) return;
-    if (this.keepalivePid !== null) {
-      this.deps.log.warn(`the session holding the distribution open is gone (pid=${this.keepalivePid}); re-arming it`);
+    if (this.keepaliveSession !== null && (await this.keepaliveAlive(this.keepaliveSession))) return;
+    if (this.keepaliveSession !== null) {
+      this.deps.log.warn(
+        `the session holding the distribution open is gone (linuxPid=${this.keepaliveSession.linuxPid}); re-arming it`,
+      );
     }
     await this.ensureDistroKeepalive();
   }

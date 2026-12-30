@@ -37,9 +37,11 @@ describe('visibility policy', () => {
     expect(decideReadyVisibility({ openOnLaunch: false, everShown: true, visible: true })).toBe('keep-hidden');
   });
 
-  it('activates the splash only when the app window is on screen', () => {
-    expect(shouldActivateSplash(true)).toBe(true);
-    expect(shouldActivateSplash(false)).toBe(false);
+  it('activates the splash when the window is on screen or this is the first launch', () => {
+    expect(shouldActivateSplash({ mainVisible: true, everShown: true })).toBe(true);
+    expect(shouldActivateSplash({ mainVisible: false, everShown: false })).toBe(true);
+    // Explicitly hidden in the tray after the user saw the app: never steal focus.
+    expect(shouldActivateSplash({ mainVisible: false, everShown: true })).toBe(false);
   });
 
   it('routes tray Open to the overlay when there is nothing loadable', () => {

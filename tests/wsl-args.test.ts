@@ -8,10 +8,12 @@ import {
   START_WRAPPER_SCRIPT,
   VERSION_PROBE_SCRIPT,
   FIND_KEEPALIVE_SCRIPT,
+  KEEPALIVE_PID_MARKER,
   KEEPALIVE_SLEEP_SECONDS,
   buildDshPathCheckArgs,
   buildFindKeepaliveArgs,
   buildKeepaliveArgs,
+  buildKeepaliveProbeArgs,
   buildDshVersionArgs,
   buildListDistrosArgs,
   buildProbeProcessArgs,
@@ -217,7 +219,10 @@ describe('installed version probe', () => {
       await writeFile(dsh, '#!/usr/bin/env node\nprocess.stdout.write("0.2.1-rc.5\\n");\n', 'utf8');
       await chmod(dsh, 0o755);
 
-      const env = { ...process.env, PATH: '/usr/bin:/bin' };
+      // GNU env localizes its diagnostic and may use typographic quotes under
+      // a non-C locale. Pin the fixture's own locale so this assertion checks
+      // the missing-node shebang failure, not the host's locale catalog.
+      const env = { ...process.env, PATH: '/usr/bin:/bin', LC_ALL: 'C' };
       const broken = spawnSync('/bin/sh', ['-c', 'exec "$0" --version', dsh], { env, encoding: 'utf8' });
       expect(broken.status).toBe(127);
       expect(`${broken.stderr}`).toContain("env: 'node': No such file or directory");
@@ -232,43 +237,62 @@ describe('installed version probe', () => {
 });
 
 describe('distribution keepalive', () => {
-  it('builds a keepalive session that is only a sleep, never a backend', () => {
+  it('builds a keepalive session that is only a marked sleep, never a backend', () => {
     expect(buildKeepaliveArgs('Ubuntu')).toEqual([
       '-d',
       'Ubuntu',
       '--exec',
       '/bin/sh',
       '-c',
-      `exec sleep ${KEEPALIVE_SLEEP_SECONDS}`,
+      `export DSH_WSL_KEEPALIVE=1; printf "%s %s\\n" "${KEEPALIVE_PID_MARKER}" "$$"; exec sleep ${KEEPALIVE_SLEEP_SECONDS}`,
     ]);
     const find = buildFindKeepaliveArgs('Ubuntu', '/usr/bin/node');
     expect(find).toContain(FIND_KEEPALIVE_SCRIPT);
     expect(find.at(-1)).toBe(String(KEEPALIVE_SLEEP_SECONDS));
+    const probe = buildKeepaliveProbeArgs('Ubuntu', '/usr/bin/node', 5151);
+    expect(probe.slice(0, -2)).toEqual(find.slice(0, -1));
+    expect(probe.at(-1)).toBe('5151');
   });
 
-  it('rejects an unusable runtime path for the lookup', () => {
+  it('rejects an unusable runtime path or PID for keepalive probes', () => {
     expect(() => buildFindKeepaliveArgs('Ubuntu', 'node')).toThrow(ArgumentError);
+    expect(() => buildKeepaliveProbeArgs('Ubuntu', 'node', 5151)).toThrow(ArgumentError);
+    expect(() => buildKeepaliveProbeArgs('Ubuntu', '/usr/bin/node', 0)).toThrow(ArgumentError);
   });
 
   // The finder reads /proc, so it can only be exercised on a Linux host.
   const itLinux = it.skipIf(process.platform !== 'linux');
 
-  itLinux('finds the keepalive it started and ignores other idle sleeps', async () => {
+  itLinux('finds only the marked keepalive and ignores unmarked or unrelated sleeps', async () => {
     const { spawn, spawnSync } = await import('node:child_process');
-    const marker = spawn('sleep', [String(KEEPALIVE_SLEEP_SECONDS)], { stdio: 'ignore' });
+    const marker = spawn('sleep', [String(KEEPALIVE_SLEEP_SECONDS)], {
+      stdio: 'ignore',
+      env: { ...process.env, DSH_WSL_KEEPALIVE: '1' },
+    });
+    const unmarked = spawn('sleep', [String(KEEPALIVE_SLEEP_SECONDS)], { stdio: 'ignore' });
     const decoy = spawn('sleep', ['123'], { stdio: 'ignore' });
     try {
-      const found = spawnSync(process.execPath, ['-e', FIND_KEEPALIVE_SCRIPT, String(KEEPALIVE_SLEEP_SECONDS)], {
-        encoding: 'utf8',
-      });
+      const found = spawnSync(
+        process.execPath,
+        ['-e', FIND_KEEPALIVE_SCRIPT, String(KEEPALIVE_SLEEP_SECONDS)],
+        { encoding: 'utf8' },
+      );
       expect(found.status).toBe(0);
       expect(Number(found.stdout.trim())).toBe(marker.pid);
 
-      // The same script must not mistake another idle sleep for the keepalive.
+      const expectedWrong = spawnSync(
+        process.execPath,
+        ['-e', FIND_KEEPALIVE_SCRIPT, String(KEEPALIVE_SLEEP_SECONDS), String(unmarked.pid)],
+        { encoding: 'utf8' },
+      );
+      expect(expectedWrong.status).toBe(3);
+
+      // A different sleep duration must never be mistaken for the keepalive.
       const wrong = spawnSync(process.execPath, ['-e', FIND_KEEPALIVE_SCRIPT, '999'], { encoding: 'utf8' });
       expect(wrong.status).toBe(3);
     } finally {
       marker.kill();
+      unmarked.kill();
       decoy.kill();
     }
   });

@@ -488,30 +488,63 @@ export function buildFindPortOwnerArgs(distro: string, nodePath: string, port: n
 export const KEEPALIVE_SLEEP_SECONDS = 2147483647;
 
 /**
+ * Marker printed by the keepalive wrapper before it execs the sleep.
+ *
+ * The wrapper prints the Linux PID so the gateway can keep the two PID domains
+ * apart; the environment marker distinguishes this app's keepalive from an
+ * unrelated long sleep (including the owner's live DSH keepalive). Repeated
+ * starts reuse only a session carrying both the exact sleep arguments and the
+ * marker.
+ */
+export const KEEPALIVE_PID_MARKER = '__dsh_keepalive_pid__';
+export const KEEPALIVE_MARKER_ENV = 'DSH_WSL_KEEPALIVE=1';
+
+/**
  * Hold a distribution open without starting or touching any backend.
  *
  * WSL2 powers a distribution off about ten seconds after its last `wsl.exe`
  * client exits, which kills everything inside it. While the app is attached to a
  * backend it does not own it has no client of its own, so it keeps this one.
  * The session is deliberately left behind: quitting the app must never take the
- * distribution, and the owner's backend, down with it. It must not be spawned
- * with `detached`, which on Windows defeats `CREATE_NO_WINDOW` and opens a
- * visible terminal window (see `gateway.ensureKeepalive`).
+ * distribution, and the owner's backend, down with it. The Windows helper that
+ * owns the wsl.exe child is detached; the console child itself is not (see
+ * `gateway.ensureKeepalive` and `detached-helper.ts`).
  */
 export function buildKeepaliveArgs(distro: string): string[] {
-  return ['-d', assertDistroName(distro), '--exec', '/bin/sh', '-c', `exec sleep ${KEEPALIVE_SLEEP_SECONDS}`];
+  return [
+    '-d',
+    assertDistroName(distro),
+    '--exec',
+    '/bin/sh',
+    '-c',
+    `export DSH_WSL_KEEPALIVE=1; printf "%s %s\\n" "${KEEPALIVE_PID_MARKER}" "$$"; exec sleep ${KEEPALIVE_SLEEP_SECONDS}`,
+  ];
 }
 
-/** Find a keepalive session this profile started earlier (read-only). */
+/**
+ * Find this app's keepalive session (read-only).
+ *
+ * With an optional expected Linux PID, only that PID is accepted. A process
+ * without the marker environment is never claimed, so the app never adopts or
+ * interferes with a live DSH keepalive it did not start.
+ */
 export const FIND_KEEPALIVE_SCRIPT = String.raw`const fs = require('fs');
-const want = process.argv[process.argv.length - 1];
+const args = process.argv.slice(1);
+const want = args[0];
+const wantPid = args[1] || '';
 for (const pid of fs.readdirSync('/proc')) {
   if (!/^\d+$/.test(pid)) continue;
+  if (wantPid !== '' && pid !== wantPid) continue;
   let raw = '';
   try { raw = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8'); } catch (error) { continue; }
   if (raw === '') continue;
   const argv = raw.split('\u0000');
-  if (argv.length >= 2 && argv[0] === 'sleep' && argv[1] === want) { process.stdout.write(pid); process.exit(0); }
+  if (argv.length < 2 || argv[0] !== 'sleep' || argv[1] !== want) continue;
+  let env = '';
+  try { env = fs.readFileSync('/proc/' + pid + '/environ', 'utf8'); } catch (error) { continue; }
+  if (!env.split('\u0000').includes('${KEEPALIVE_MARKER_ENV}')) continue;
+  process.stdout.write(pid);
+  process.exit(0);
 }
 process.exit(3);`;
 
@@ -526,6 +559,11 @@ export function buildFindKeepaliveArgs(distro: string, nodePath: string): string
     FIND_KEEPALIVE_SCRIPT,
     String(KEEPALIVE_SLEEP_SECONDS),
   ];
+}
+
+/** Probe one exact Linux keepalive PID (read-only). */
+export function buildKeepaliveProbeArgs(distro: string, nodePath: string, pid: number): string[] {
+  return [...buildFindKeepaliveArgs(distro, nodePath), String(assertLinuxPid(pid))];
 }
 
 /** Exit codes of the guarded signal script. */

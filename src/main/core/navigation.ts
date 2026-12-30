@@ -123,6 +123,16 @@ function requestedMediaKinds(record: Record<string, unknown>): string[] | null {
   return kinds;
 }
 
+/**
+ * Chromium serializes a security origin in permission details with a trailing
+ * slash (`http://127.0.0.1:3080/`) while the active origin is slashless. Accept
+ * exactly that single shape — never a second slash, path, query, fragment,
+ * whitespace or any other host/port/scheme.
+ */
+function isExactActiveOrigin(candidate: unknown, activeOrigin: string): boolean {
+  return typeof candidate === 'string' && (candidate === activeOrigin || candidate === `${activeOrigin}/`);
+}
+
 /** Shared binding checks: trusted WebContents, exact origin and main frame. */
 function trustedPermissionDetails(context: PermissionBaseContext): Record<string, unknown> | null {
   if (typeof context !== 'object' || context === null) return null;
@@ -139,16 +149,14 @@ function trustedPermissionDetails(context: PermissionBaseContext): Record<string
   if (typeof details.requestingUrl !== 'string') return null;
   // Only the same exact origin, no credentials and no other host/port/scheme.
   if (!isSameLoopbackOrigin(details.requestingUrl, context.activeOrigin)) return null;
-  if (context.requestingOrigin !== null) {
-    if (typeof context.requestingOrigin !== 'string' || context.requestingOrigin !== context.activeOrigin) {
-      return null;
-    }
+  if (context.requestingOrigin !== null && !isExactActiveOrigin(context.requestingOrigin, context.activeOrigin)) {
+    return null;
   }
-  if (details.securityOrigin !== undefined) {
-    if (typeof details.securityOrigin !== 'string' || details.securityOrigin !== context.activeOrigin) return null;
+  if (details.securityOrigin !== undefined && !isExactActiveOrigin(details.securityOrigin, context.activeOrigin)) {
+    return null;
   }
-  if (details.embeddingOrigin !== undefined) {
-    if (typeof details.embeddingOrigin !== 'string' || details.embeddingOrigin !== context.activeOrigin) return null;
+  if (details.embeddingOrigin !== undefined && !isExactActiveOrigin(details.embeddingOrigin, context.activeOrigin)) {
+    return null;
   }
   return details;
 }
