@@ -11,6 +11,7 @@ import { createWebClient } from '../src/main/electron/web-client.js';
 import { Supervisor } from '../src/main/core/supervisor.js';
 import type { Logger } from '../src/main/core/logger.js';
 import { backendProbe, createHarness, lastStatus } from './helpers.js';
+import { dshSessionCookie } from './dsh-cookie.js';
 import { readFileSync } from 'node:fs';
 
 const TOKEN = 'synthetic-token-0123456789abcdef';
@@ -148,18 +149,19 @@ describe('R2 bootstrap token exchange', () => {
     const session = new FakeSession();
     let tokenHits = 0;
     let rootHitsWithCookie = 0;
+    let cookie = {} as ReturnType<typeof dshSessionCookie>;
     const site = await listen((req, res) => {
       if (req.url === TOKEN_PATH) {
         tokenHits += 1;
         res.writeHead(303, {
           Location: './',
-          'Set-Cookie': 'dsh_session=synthetic-cookie; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
+          'Set-Cookie': cookie.setCookie,
         });
         res.end();
         return;
       }
       if (req.url === '/') {
-        if ((req.headers.cookie ?? '').includes('dsh_session=synthetic-cookie')) {
+        if ((req.headers.cookie ?? '').includes(cookie.pair)) {
           rootHitsWithCookie += 1;
           res.writeHead(200, { 'Content-Type': 'text/html' });
           res.end('<html>ok</html>');
@@ -172,6 +174,7 @@ describe('R2 bootstrap token exchange', () => {
       res.writeHead(404);
       res.end('not found');
     });
+    cookie = dshSessionCookie(site.origin);
     const { client, entries } = clientFor(session);
 
     const status = await client.bootstrapToken(`${site.origin}${TOKEN_PATH}`);
@@ -180,10 +183,10 @@ describe('R2 bootstrap token exchange', () => {
     expect(tokenHits).toBe(1);
     // One authenticated root request in the exchange plus the health check.
     expect(rootHitsWithCookie).toBe(2);
-    expect(session.value('dsh_session')).toBe('synthetic-cookie');
+    expect(session.value(cookie.name)).toBe(cookie.value);
     expect(session.calls.some((call) => call.url === `${site.origin}/`)).toBe(true);
     expect(entries.join('\n')).not.toContain(TOKEN);
-    expect(entries.join('\n')).not.toContain('synthetic-cookie');
+    expect(entries.join('\n')).not.toContain(cookie.value);
   });
 
   it('never requests a foreign origin, port or scheme target from a redirect', async () => {
@@ -195,10 +198,10 @@ describe('R2 bootstrap token exchange', () => {
     foreign.server.on('request', () => {
       foreignHits += 1;
     });
-    const site = await listen((_req, res) => {
+    const site = await listen((req, res) => {
       res.writeHead(303, {
         Location: `${foreign.origin}/`,
-        'Set-Cookie': 'dsh_session=synthetic-cookie; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
+        'Set-Cookie': dshSessionCookie(`http://${req.headers.host}`).setCookie,
       });
       res.end();
     });
@@ -222,10 +225,10 @@ describe('R2 bootstrap token exchange', () => {
     ['different host', 'http://localhost:3080/'],
   ])('rejects an invalid clean redirect: %s', async (_label, location) => {
     let hits = 0;
-    const site = await listen((_req, res) => {
+    const site = await listen((req, res) => {
       hits += 1;
       const headers: Record<string, string> = {
-        'Set-Cookie': 'dsh_session=x; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
+        'Set-Cookie': dshSessionCookie(`http://${req.headers.host}`).setCookie,
       };
       if (location !== null) headers.Location = location.replace('3080', String((res.socket?.localPort ?? 3080) as number));
       res.writeHead(303, headers);
@@ -249,10 +252,10 @@ describe('R2 bootstrap token exchange', () => {
     foreign.server.on('request', () => {
       foreignHits += 1;
     });
-    const site = await listen((_req, res) => {
+    const site = await listen((req, res) => {
       res.writeHead(303, {
         Location: `http://127.0.0.1:${foreign.port}/`,
-        'Set-Cookie': 'dsh_session=x; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
+        'Set-Cookie': dshSessionCookie(`http://${req.headers.host}`).setCookie,
       });
       res.end();
     });
@@ -264,11 +267,11 @@ describe('R2 bootstrap token exchange', () => {
 
   it('bounds redirects and rejects a redirect loop', async () => {
     let hits = 0;
-    const site = await listen((_req, res) => {
+    const site = await listen((req, res) => {
       hits += 1;
       res.writeHead(303, {
         Location: '/',
-        'Set-Cookie': 'dsh_session=x; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
+        'Set-Cookie': dshSessionCookie(`http://${req.headers.host}`).setCookie,
       });
       res.end();
     });
@@ -331,17 +334,18 @@ describe('R2 bootstrap token exchange', () => {
   });
 
   it('keeps external reauthorization working end to end over loopback', async () => {
+    let cookie = {} as ReturnType<typeof dshSessionCookie>;
     const site = await listen((req, res) => {
       if (req.url === TOKEN_PATH) {
         res.writeHead(303, {
           Location: './',
-          'Set-Cookie': 'dsh_session=reauth-cookie; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
+          'Set-Cookie': cookie.setCookie,
         });
         res.end();
         return;
       }
       if (req.url === '/') {
-        if ((req.headers.cookie ?? '').includes('dsh_session=reauth-cookie')) {
+        if (req.headers.cookie === cookie.pair) {
           res.writeHead(200);
           res.end('ok');
         } else {
@@ -353,6 +357,7 @@ describe('R2 bootstrap token exchange', () => {
       res.writeHead(404);
       res.end('not found');
     });
+    cookie = dshSessionCookie(site.origin);
     const port = site.port;
     const EXTERNAL_PID = 9191;
     const harness = createHarness({

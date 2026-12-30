@@ -1,4 +1,5 @@
 /** WebUI client bound to the isolated Electron session partition. */
+import { createHash } from 'node:crypto';
 import type { WebClient } from '../core/supervisor.js';
 import type { Logger } from '../core/logger.js';
 import {
@@ -48,6 +49,63 @@ export interface SessionLike {
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const COOKIE_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const DSH_COOKIE_PREFIX = 'dsh-auth-';
+const DSH_COOKIE_VERSION = 'v1';
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * The documented DSH browser-session cookie is bound to the exact HTTP
+ * authority (`host:port`): its name is the prefix plus the unpadded base64url
+ * SHA-256 digest of that authority, and its value is a signed v1 payload.
+ * Verified against @deepseek-ai/dsh-host-authentication-token 0.2.3-alpha.4,
+ * 0.3.0-rc.3 and 0.4.0-rc.2 (the documented 0.2.x train uses the same protocol).
+ */
+function dshSessionCookieName(authority: string): string {
+  return `${DSH_COOKIE_PREFIX}${createHash('sha256').update(authority).digest('base64url')}`;
+}
+
+function decodeBase64Url(value: string): Buffer | null {
+  if (!BASE64URL.test(value) || value.length % 4 === 1) return null;
+  const padding = '='.repeat((4 - (value.length % 4)) % 4);
+  const decoded = Buffer.from(value.replaceAll('-', '+').replaceAll('_', '/') + padding, 'base64');
+  return decoded.toString('base64url') === value ? decoded : null;
+}
+
+/**
+ * Validate the signed-shaped DSH browser cookie without the server's private
+ * signing secret: the payload must be the v1 login payload bound to this exact
+ * authority and still current. The actual signature is confirmed only by the
+ * isolated session health request; a public 200 is never accepted by itself.
+ */
+function isDshSessionCookieValue(value: string, authority: string, nowMs: number): boolean {
+  const parts = value.split('.');
+  if (parts.length !== 3) return false;
+  const [version, body, encodedSignature] = parts;
+  if (
+    version !== DSH_COOKIE_VERSION ||
+    body === undefined ||
+    encodedSignature === undefined ||
+    body === '' ||
+    encodedSignature === ''
+  ) {
+    return false;
+  }
+  const bodyBytes = decodeBase64Url(body);
+  const signature = decodeBase64Url(encodedSignature);
+  if (bodyBytes === null || signature === null || signature.length !== 32) return false;
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(bodyBytes.toString('utf8'));
+  } catch {
+    return false;
+  }
+  if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded)) return false;
+  const payload = decoded as Record<string, unknown>;
+  if (payload.version !== 1 || payload.authority !== authority) return false;
+  if (typeof payload.issuedAt !== 'number' || !Number.isSafeInteger(payload.issuedAt)) return false;
+  if (typeof payload.expiresAt !== 'number' || !Number.isSafeInteger(payload.expiresAt)) return false;
+  return payload.issuedAt <= nowMs && payload.expiresAt > nowMs && payload.expiresAt > payload.issuedAt;
+}
 
 interface StoredCookie {
   name: string;
@@ -73,7 +131,11 @@ interface StagedCookies {
   rollback(): Promise<void>;
 }
 
-function parseCookie(raw: string, nowMs: number): { ok: true; cookie: StoredCookie } | { ok: false; reason: string } {
+function parseCookie(
+  raw: string,
+  origin: string,
+  nowMs: number,
+): { ok: true; cookie: StoredCookie } | { ok: false; reason: string } {
   const parts = raw.split(';');
   const head = (parts[0] ?? '').trim();
   const separator = head.indexOf('=');
@@ -84,6 +146,10 @@ function parseCookie(raw: string, nowMs: number): { ok: true; cookie: StoredCook
     return { ok: false, reason: 'malformed-cookie' };
   }
   if (/[\u0000-\u001F\u007F;]/.test(value)) return { ok: false, reason: 'malformed-cookie' };
+  const authority = new URL(origin).host;
+  if (name !== dshSessionCookieName(authority)) {
+    return { ok: false, reason: 'unexpected-cookie-name' };
+  }
 
   let httpOnly = false;
   let sameSite: 'strict' | null = null;
@@ -161,6 +227,12 @@ function parseCookie(raw: string, nowMs: number): { ok: true; cookie: StoredCook
     expirationDate = Math.floor(expiresMs / 1000);
     if (expirationDate <= nowSeconds) return { ok: false, reason: 'expired-cookie' };
   }
+  if (maxAge === null && expiresMs === null) {
+    return { ok: false, reason: 'missing-cookie-lifetime' };
+  }
+  if (!isDshSessionCookieValue(value, authority, nowMs)) {
+    return { ok: false, reason: 'invalid-cookie-value' };
+  }
 
   return {
     ok: true,
@@ -176,7 +248,11 @@ function parseCookie(raw: string, nowMs: number): { ok: true; cookie: StoredCook
   };
 }
 
-function parseSetCookieHeaders(response: Response, nowMs = Date.now()): CookieParseResult {
+function parseSetCookieHeaders(
+  response: Response,
+  origin: string,
+  nowMs = Date.now(),
+): CookieParseResult {
   const headers = response.headers as Headers & { getSetCookie?: () => string[] };
   const rawHeaders =
     typeof headers.getSetCookie === 'function'
@@ -189,7 +265,7 @@ function parseSetCookieHeaders(response: Response, nowMs = Date.now()): CookiePa
   // The verified upstream exchange sets exactly one session cookie. Accepting
   // extra cookies would persist unrelated state in the isolated partition.
   if (rawHeaders.length !== 1) return { ok: false, reason: 'unexpected-additional-cookie' };
-  const parsed = parseCookie(rawHeaders[0] as string, nowMs);
+  const parsed = parseCookie(rawHeaders[0] as string, origin, nowMs);
   if (!parsed.ok) return parsed;
   return { ok: true, cookies: [parsed.cookie] };
 }
@@ -361,7 +437,7 @@ export function createWebClient(getSession: () => SessionLike, log: Logger): Web
               return 0;
             }
             if (redirects === 0) {
-              const cookieResult = parseSetCookieHeaders(response);
+              const cookieResult = parseSetCookieHeaders(response, parsed.origin);
               if (!cookieResult.ok) {
                 log.warn(`startup token exchange refused (${cookieResult.reason})`);
                 return 0;

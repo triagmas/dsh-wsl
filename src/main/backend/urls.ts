@@ -254,11 +254,20 @@ const REDACTION_RULES: RedactionRule[] = [
   { pattern: /\bAIza[0-9A-Za-z_-]{20,}\b/g, replacement: '[redacted]', continuation: /[0-9A-Za-z_-]/ },
   { pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, replacement: '[redacted]', continuation: /[A-Za-z0-9-]/ },
   { pattern: /\bAKIA[0-9A-Z]{16}\b/g, replacement: '[redacted]', continuation: /[0-9A-Z]/ },
-  // JSON/quoted key-value secrets (apiKey, token, secret, password).
+  // Closed JSON/quoted key-value secrets (apiKey, token, secret, password).
   {
     pattern:
-      /(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)["']?\s*[:=]\s*["'])(?!\[redacted\])[^"'\s]{8,}(["'])/gi,
-    replacement: '$1[redacted]$2',
+      /(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)["']?\s*[:=]\s*["'])(?!\[redacted\])([^"'\r\n]*)(["'])/gi,
+    replacement: '$1[redacted]$3',
+  },
+  // An unclosed quoted value at a chunk/truncation boundary is ambiguous: fail
+  // closed through the end of its line and remember the continuation so a
+  // streamed tail drops the remaining secret characters in later chunks.
+  {
+    pattern:
+      /(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)["']?\s*[:=]\s*["'])(?!\[redacted\])([^"'\r\n]*)(?=\r?\n|$)/gi,
+    replacement: '$1[redacted]',
+    continuation: /[^"'\r\n]/,
   },
   // Unquoted key-value secrets.
   {

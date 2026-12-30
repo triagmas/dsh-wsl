@@ -255,11 +255,15 @@ origin. `bootstrapToken` validates the bare token URL before any request, then
 performs the redirect exchange manually and accepts only a clean same-origin
 loopback root `Location` (bounded redirects, loop rejection, exact host, port
 and scheme; a foreign or malformed `Location` is never requested). A clean
-redirect response must carry exactly one valid `Set-Cookie` for the host-only
-loopback root: `HttpOnly`, `SameSite=Strict`, root `Path`, no
-`Domain`/`Secure`/`Partitioned`/unknown attributes, and a positive lifetime
-(future `Expires` when present). Expired, malformed or additional cookies are
-refused before any write. Only after the redirect chain reaches the expected
+redirect response must carry exactly one valid DSH browser-session cookie for
+the host-only loopback root: the generated authority-bound name
+`dsh-auth-<base64url(sha256(host:port))>`, a signed-shaped v1 payload bound to
+that same authority with valid issue/expiry times, `HttpOnly`,
+`SameSite=Strict`, root `Path`, no `Domain`/`Secure`/`Partitioned`/unknown
+attributes, and a positive lifetime (future `Expires` when present). Unrelated,
+wrong-authority, expired, malformed, additional or payload-invalid cookies are
+refused before any write; a public root `200` alone is never authentication.
+Only after the redirect chain reaches the expected
 root `200` does the client snapshot the affected cookie via
 `session.cookies.get`, stage the cookie with `session.cookies.set`, and confirm
 session health through `ses.fetch`; a rejected store write or non-200 health
@@ -318,15 +322,18 @@ channels, and it may not navigate away from `file://` or open windows.
   views/frames/origins and invalid details are denied by default. The allowlist
   is `fullscreen`, `clipboard-sanitized-write`, and microphone-only `media`
   (`audio`, no camera or unknown/combined kinds) only while the main window is
-  visible **and** the user explicitly allowed it for that exact view and
-  origin. A trusted visible microphone request opens a modal Allow/Deny dialog
-  with Deny as default and cancel action; one prompt is shared per view, and
-  only an explicit Allow followed by revalidation of the trusted view, origin,
-  window and media request establishes the grant. The grant is cleared for a
-  new backend view, a forced reload or an origin change, and the synchronous
-  permission check handler never shows UI. A visible window alone never grants
-  the microphone. Notifications, geolocation, MIDI, display capture and other
-  devices remain denied.
+  visible **and** the user explicitly allowed it for the current document
+  generation and origin. A trusted visible microphone request opens a modal
+  Allow/Deny dialog with Deny as default and cancel action; one prompt is shared
+  per current document, every waiting callback and the post-dialog check are
+  bound to that generation, and only an explicit Allow followed by
+  revalidation of the trusted view, origin, window and media request
+  establishes the grant. Forced reload/recovery, main-frame navigation, origin
+  change, renderer loss or a destroyed backend view invalidates pending
+  decisions and the recorded grant; the synchronous permission check handler
+  never shows UI. A visible window alone never grants the microphone.
+  Notifications, geolocation, MIDI, display capture and other devices remain
+  denied.
 - Downloads are cancelled; `will-attach-webview` is refused.
 - Close (X) hides to tray; only the tray Quit path destroys windows.
 
@@ -353,8 +360,10 @@ keeps 4000 characters plus `[stderr truncated ...]`; command stdout and stderr
 captures keep the newest 256 KiB per stream; and an oversized error hint is
 redacted before being capped to its newest characters while preserving the last
 error line. The stderr tail tracks a secret split across stream chunks and
-swallows its continuation instead of truncating away the identifying prefix. A
-truncated command capture, a 512 KiB bounded log suffix read, or a UI display
+swallows its continuation instead of truncating away the identifying prefix;
+quoted JSON/key-value values track continuation through chunk and retained-tail
+boundaries, and an unclosed quoted value fails closed through its line end.
+A truncated command capture, a 512 KiB bounded log suffix read, or a UI display
 value redacts before capping; if a capture/suffix read starts mid-line, its
 possibly-partial first line is dropped fail-closed. A single log message is
 redacted then capped, and the log file is capped at 2 MiB by trimming the oldest
@@ -476,8 +485,12 @@ redaction across file/tail/console) and `tests/r2-rework.test.ts` (explicit
 cookie lifetime/scope and rollback after health or partial store failure,
 redaction across chunk/capture/log-suffix boundaries, unsupported/unidentifiable
 filesystem refusal before `mkdir` and at launch, explicit microphone consent
-policy/wiring). R1's console-update tests were extended with a race where a
-saved backend record appears while the awaited port probe is in flight.
+policy/wiring) and `tests/r2-rework2.test.ts` (actual authority-bound DSH cookie
+name/value and unrelated-cookie refusal, quoted JSON redaction through chunks,
+retained tail, log and UI, and mocked actual `Windows` lifecycle for
+document-generation-bound microphone consent). R1's console-update tests were
+extended with a race where a saved backend record appears while the awaited
+port probe is in flight.
 
 `npm run smoke:headless` additionally starts the real built main process under
 Xvfb with a sanitised environment (Windows interop removed from `PATH`, throw-away

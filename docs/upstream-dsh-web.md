@@ -67,6 +67,20 @@ logged without the URL or token.
 - `GET /?token=...` is the login exchange: the server writes a signed,
   host-only, `HttpOnly`, `SameSite=Strict`, `Path=/` cookie bound to
   `hostname:port` and redirects to `./`, dropping the token.
+- The browser-session cookie identity was inspected in the published
+  `@deepseek-ai/dsh-host-authentication-token` sources: `0.2.3-alpha.4`,
+  `0.3.0-rc.3` and `0.4.0-rc.2` (the last also installed locally as DSH
+  `0.4.0-rc.2`). All generate the name
+  `dsh-auth-<unpadded-base64url(sha256(host:port))>` and the value
+  `v1.<base64url(JSON payload)>.<base64url(HMAC-SHA256)>`; the payload carries
+  `version: 1`, the exact HTTP authority, `issuedAt` and `expiresAt` (`0.4`
+  adds optional `deviceKind`, `nonce` and `loginAt`). The shell validates the
+  generated name, signed payload shape/authority/lifetime and cookie
+  attributes; only the server can verify the HMAC, so the isolated session
+  health request remains the final authentication check. The exact
+  `0.2.1-rc.5` package was not present in the local cache for re-inspection;
+  the nearest cached `0.2.x` release and all later inspected releases use this
+  protocol.
 - The cookie signing secret is persisted in `$DSH_HOME/.credentials.yaml`, so a
   cookie survives backend restarts; the *token* does not.
 - Cookie lifetime defaults to 30 days (`cookieMaxAgeDays`).

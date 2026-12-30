@@ -49,9 +49,11 @@ Launch tokens, cookies, prompt or workspace content, and local user directories
   api-key, secret and password fields in key/value, JSON or environment form.
   Redaction happens before truncation on every diagnostic path, including the
   stderr tail, command hints, log file and UI display; a streamed tail tracks a
-  secret split across chunks and swallows its continuation. This is a finite
-  known-shape filter, not a promise to detect every possible secret; never put
-  real credentials in reports.
+  secret split across chunks and swallows its continuation, including quoted
+  JSON/key-value values crossing chunk or retained-tail boundaries, and an
+  unclosed quoted value fails closed through the end of its line. This is a
+  finite known-shape filter, not a promise to detect every possible secret;
+  never put real credentials in reports.
 - Backend stream lines keep at most 8192 characters plus a truncation marker;
   collected lines keep at most 2000 lines and 512 KiB with an `[output truncated: ...]`
   marker; the stderr tail keeps 4000 characters plus `[stderr truncated ...]`;

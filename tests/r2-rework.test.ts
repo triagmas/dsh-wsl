@@ -30,6 +30,7 @@ import type { Logger } from '../src/main/core/logger.js';
 import { createWslGateway } from '../src/main/wsl/gateway.js';
 import { PREPARE_ISOLATION_SCRIPT, SCRIPT_ARGV0, START_WRAPPER_SCRIPT } from '../src/main/wsl/args.js';
 import { decidePermission } from '../src/main/core/navigation.js';
+import { dshSessionCookie } from './dsh-cookie.js';
 
 const ORIGIN = 'http://127.0.0.1:3080';
 const TOKEN = 'synthetic-token-0123456789abcdef';
@@ -181,44 +182,45 @@ function clientFor(session: FakeSession): ReturnType<typeof createWebClient> {
 describe('R2 REWORK P2-2 bootstrap cookie semantics and rollback', () => {
   it('leaves the cookie jar untouched when the post-redirect session is rejected', async () => {
     const session = new FakeSession();
-    session.seed('dsh_session', 'previous-session-value');
+    let cookie = {} as ReturnType<typeof dshSessionCookie>;
     const site = await listen((req, res) => {
       if (req.url === TOKEN_PATH) {
-        res.writeHead(303, {
-          Location: './',
-          'Set-Cookie':
-            'dsh_session=replacement-session; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
-        });
+        res.writeHead(303, { Location: './', 'Set-Cookie': cookie.setCookie });
         res.end();
         return;
       }
       res.writeHead(401);
       res.end('login required');
     });
+    cookie = dshSessionCookie(site.origin);
+    session.seed(cookie.name, 'previous-session-value');
 
     const status = await clientFor(session).bootstrapToken(`${site.origin}${TOKEN_PATH}`);
 
     expect(status).not.toBe(200);
     expect(session.setCalls).toBe(0);
-    expect(session.jar.get('dsh_session')?.value).toBe('previous-session-value');
+    expect(session.jar.get(cookie.name)?.value).toBe('previous-session-value');
   });
 
   it.each([
-    ['expired Max-Age', 'dsh_session=x; HttpOnly; Path=/; SameSite=Strict; Max-Age=0'],
+    ['expired Max-Age', 'HttpOnly; Path=/; SameSite=Strict; Max-Age=0'],
     [
       'expired Expires',
-      'dsh_session=x; HttpOnly; Path=/; SameSite=Strict; Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+      'HttpOnly; Path=/; SameSite=Strict; Expires=Thu, 01 Jan 1970 00:00:00 GMT',
     ],
-    ['non-root Path', 'dsh_session=x; HttpOnly; Path=/app; SameSite=Strict'],
-    ['Domain attribute', 'dsh_session=x; HttpOnly; Path=/; SameSite=Strict; Domain=127.0.0.1'],
-    ['Secure on loopback HTTP', 'dsh_session=x; HttpOnly; Path=/; SameSite=Strict; Secure'],
-    ['non-strict SameSite', 'dsh_session=x; HttpOnly; Path=/; SameSite=Lax'],
-    ['missing HttpOnly', 'dsh_session=x; Path=/; SameSite=Strict'],
-    ['unknown/partitioned attribute', 'dsh_session=x; HttpOnly; Path=/; SameSite=Strict; Partitioned'],
-  ])('refuses an invalid session cookie (%s)', async (_label, cookie) => {
+    ['non-root Path', 'HttpOnly; Path=/app; SameSite=Strict'],
+    ['Domain attribute', 'HttpOnly; Path=/; SameSite=Strict; Domain=127.0.0.1'],
+    ['Secure on loopback HTTP', 'HttpOnly; Path=/; SameSite=Strict; Secure'],
+    ['non-strict SameSite', 'HttpOnly; Path=/; SameSite=Lax'],
+    ['missing HttpOnly', 'Path=/; SameSite=Strict'],
+    ['unknown/partitioned attribute', 'HttpOnly; Path=/; SameSite=Strict; Partitioned'],
+  ])('refuses an invalid session cookie (%s)', async (_label, attributes) => {
     const site = await listen((req, res) => {
       if (req.url === TOKEN_PATH) {
-        res.writeHead(303, { Location: './', 'Set-Cookie': cookie });
+        res.writeHead(303, {
+          Location: './',
+          'Set-Cookie': dshSessionCookie(`http://${req.headers.host}`, { attributes }).setCookie,
+        });
         res.end();
         return;
       }
@@ -233,12 +235,13 @@ describe('R2 REWORK P2-2 bootstrap cookie semantics and rollback', () => {
   });
 
   it('refuses an additional Set-Cookie header instead of persisting unrelated cookies', async () => {
+    let cookie = {} as ReturnType<typeof dshSessionCookie>;
     const site = await listen((req, res) => {
       if (req.url === TOKEN_PATH) {
         res.writeHead(303, {
           Location: './',
           'Set-Cookie': [
-            'dsh_session=replacement-session; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
+            cookie.setCookie,
             'unrelated=value; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
           ],
         });
@@ -248,6 +251,7 @@ describe('R2 REWORK P2-2 bootstrap cookie semantics and rollback', () => {
       res.writeHead(200);
       res.end('ok');
     });
+    cookie = dshSessionCookie(site.origin);
     const session = new FakeSession();
     expect(await clientFor(session).bootstrapToken(`${site.origin}${TOKEN_PATH}`)).not.toBe(200);
     expect(session.setCalls).toBe(0);
@@ -256,16 +260,17 @@ describe('R2 REWORK P2-2 bootstrap cookie semantics and rollback', () => {
 
   it('accepts a single strict session cookie with a future Expires lifetime', async () => {
     const expires = 'Wed, 01 Jan 2099 00:00:00 GMT';
+    let cookie = {} as ReturnType<typeof dshSessionCookie>;
     const site = await listen((req, res) => {
       if (req.url === TOKEN_PATH) {
         res.writeHead(303, {
           Location: './',
-          'Set-Cookie': `dsh_session=future-session; HttpOnly; Path=/; SameSite=Strict; Expires=${expires}`,
+          'Set-Cookie': cookie.setCookie,
         });
         res.end();
         return;
       }
-      if ((req.headers.cookie ?? '').includes('dsh_session=future-session')) {
+      if (req.headers.cookie === cookie.pair) {
         res.writeHead(200);
         res.end('ok');
         return;
@@ -273,54 +278,54 @@ describe('R2 REWORK P2-2 bootstrap cookie semantics and rollback', () => {
       res.writeHead(401);
       res.end('login required');
     });
+    cookie = dshSessionCookie(site.origin, {
+      expiresAt: Date.parse(expires),
+      attributes: `HttpOnly; Path=/; SameSite=Strict; Expires=${expires}`,
+    });
     const session = new FakeSession();
     expect(await clientFor(session).bootstrapToken(`${site.origin}${TOKEN_PATH}`)).toBe(200);
-    const stored = session.jar.get('dsh_session');
-    expect(stored?.value).toBe('future-session');
+    const stored = session.jar.get(cookie.name);
+    expect(stored?.value).toBe(cookie.value);
     expect(stored?.session).toBe(false);
     expect(stored?.expirationDate).toBe(Math.floor(Date.parse(expires) / 1000));
   });
 
   it('restores the previous cookie when health fails after the cookie was applied', async () => {
     const session = new FakeSession();
-    session.seed('dsh_session', 'previous-session-value');
+    let cookie = {} as ReturnType<typeof dshSessionCookie>;
     session.healthOverride = 401;
     const site = await listen((req, res) => {
       if (req.url === TOKEN_PATH) {
-        res.writeHead(303, {
-          Location: './',
-          'Set-Cookie':
-            'dsh_session=replacement-session; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
-        });
+        res.writeHead(303, { Location: './', 'Set-Cookie': cookie.setCookie });
         res.end();
         return;
       }
       res.writeHead(200);
       res.end('ok');
     });
+    cookie = dshSessionCookie(site.origin);
+    session.seed(cookie.name, 'previous-session-value');
 
     const status = await clientFor(session).bootstrapToken(`${site.origin}${TOKEN_PATH}`);
 
     expect(status).not.toBe(200);
-    expect(session.jar.get('dsh_session')?.value).toBe('previous-session-value');
+    expect(session.jar.get(cookie.name)?.value).toBe('previous-session-value');
   });
 
   it('leaves no new cookie when health fails with no previous session', async () => {
     const session = new FakeSession();
+    let cookie = {} as ReturnType<typeof dshSessionCookie>;
     session.healthOverride = 401;
     const site = await listen((req, res) => {
       if (req.url === TOKEN_PATH) {
-        res.writeHead(303, {
-          Location: './',
-          'Set-Cookie':
-            'dsh_session=replacement-session; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
-        });
+        res.writeHead(303, { Location: './', 'Set-Cookie': cookie.setCookie });
         res.end();
         return;
       }
       res.writeHead(200);
       res.end('ok');
     });
+    cookie = dshSessionCookie(site.origin);
 
     expect(await clientFor(session).bootstrapToken(`${site.origin}${TOKEN_PATH}`)).not.toBe(200);
     expect(session.setCalls).toBe(1);
@@ -329,26 +334,24 @@ describe('R2 REWORK P2-2 bootstrap cookie semantics and rollback', () => {
 
   it('restores the previous cookie when the store rejects after applying the new one', async () => {
     const session = new FakeSession();
-    session.seed('dsh_session', 'previous-session-value');
-    session.failSetOn = 'dsh_session';
-    session.failSetAfterWrite = true;
+    let cookie = {} as ReturnType<typeof dshSessionCookie>;
     const site = await listen((req, res) => {
       if (req.url === TOKEN_PATH) {
-        res.writeHead(303, {
-          Location: './',
-          'Set-Cookie':
-            'dsh_session=replacement-session; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
-        });
+        res.writeHead(303, { Location: './', 'Set-Cookie': cookie.setCookie });
         res.end();
         return;
       }
       res.writeHead(200);
       res.end('ok');
     });
+    cookie = dshSessionCookie(site.origin);
+    session.seed(cookie.name, 'previous-session-value');
+    session.failSetOn = cookie.name;
+    session.failSetAfterWrite = true;
 
     expect(await clientFor(session).bootstrapToken(`${site.origin}${TOKEN_PATH}`)).not.toBe(200);
     expect(session.setCalls).toBe(2);
-    expect(session.jar.get('dsh_session')?.value).toBe('previous-session-value');
+    expect(session.jar.get(cookie.name)?.value).toBe('previous-session-value');
   });
 });
 
