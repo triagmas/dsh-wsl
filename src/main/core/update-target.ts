@@ -16,7 +16,13 @@ import type { DshInstallation, SharedDshReport } from './dsh-locate.js';
 import type { ManualUpdatePlan } from './manual-update.js';
 
 export interface UpdateBackendIdentity {
-  kind: 'owned' | 'attached' | 'none';
+  /**
+   * `unconfirmed` means a saved app-owned record exists for this target, but
+   * its process could not be verified yet. It names the recorded process so a
+   * stale window cannot silently become "no backend"; it never authorizes a
+   * pause or a console run.
+   */
+  kind: 'owned' | 'attached' | 'unconfirmed' | 'none';
   /** Distribution the backend runs in. */
   distro: string;
   pid: number | null;

@@ -336,6 +336,21 @@ describe('manual update commands', () => {
     expect(plan.description).toContain('No backend is running');
   });
 
+  it('blocks console Run when a saved backend could not be confirmed', () => {
+    const plan = buildManualUpdatePlan({
+      installation: installation(),
+      target: '0.2.2',
+      backend: 'unconfirmed',
+      unit: null,
+    });
+    expect(plan.state).toBe('pending');
+    expect(plan.commands).toEqual([`"/usr/bin/npm" install -g --prefix "/home/triag/.npm-global" ${DSH_PACKAGE}@0.2.2`]);
+    expect(plan.runInConsole).toBe(false);
+    expect(plan.description).toMatch(/saved backend could not be confirmed/i);
+    expect(plan.description).toContain('WSL terminal');
+    expect(plan.description).not.toContain('No backend is running');
+  });
+
   it('drops a unit name that does not pass the guard', () => {
     const plan = buildManualUpdatePlan({
       installation: installation(),

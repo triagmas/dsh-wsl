@@ -187,6 +187,20 @@ export type StopOutcome =
   | { status: 'unknown'; reason: string }
   | { status: 'failed'; reason: string };
 
+/**
+ * Result of checking the persisted ownership proof for the current target.
+ *
+ * `unconfirmed` keeps the original record: an inconclusive probe proves neither
+ * that the backend is absent nor that it can be stopped. `absent` is returned
+ * only when no record exists for this target or a definite gone/foreign verdict
+ * cleared it.
+ */
+interface PersistedBackendInspection {
+  status: 'absent' | 'owned' | 'unconfirmed';
+  record: OwnedServerRecord | null;
+  reason: string | null;
+}
+
 function isSafeStop(outcome: StopOutcome): boolean {
   return outcome.status !== 'unknown' && outcome.status !== 'failed';
 }
@@ -463,7 +477,70 @@ export class Supervisor {
         unit: null,
       };
     }
+    // A saved record for this target is ownership proof even when no process is
+    // confirmed in memory. Reporting `none` here would let update capture offer
+    // a no-backend console beside a possibly live backend.
+    const recorded = this.persistedRecordForCurrentTarget();
+    if (recorded !== null) {
+      return {
+        kind: 'unconfirmed',
+        distro,
+        pid: recorded.pid,
+        startTime: recorded.startTime,
+        port: recorded.port,
+        unit: null,
+      };
+    }
     return { kind: 'none', distro, pid: null, startTime: null, port: this.port(), unit: null };
+  }
+
+  /** Persisted app-owned record for the current target distribution, if any. */
+  private persistedRecordForCurrentTarget(): OwnedServerRecord | null {
+    const recorded = this.deps.registry.read();
+    return recorded !== null && recorded.distro === this.distro() ? recorded : null;
+  }
+
+  /**
+   * Verify the persisted ownership proof for the current target.
+   *
+   * Cold startup and the serialized update boundary share this classification:
+   * an unknown probe keeps the original record as `unconfirmed` and never
+   * clears it; only a definite gone/foreign verdict clears the record that was
+   * checked, and an owned process is reported as such. A record for another
+   * distribution is left untouched and is not proof for this target.
+   */
+  private async inspectPersistedBackend(): Promise<PersistedBackendInspection> {
+    const recorded = this.persistedRecordForCurrentTarget();
+    if (recorded === null) return { status: 'absent', record: null, reason: null };
+    const outcome = await this.probeProcessOutcome(recorded.distro, recorded.pid);
+    const proof = verifyOwnershipOutcome(outcome, {
+      port: recorded.port,
+      startTime: recorded.startTime,
+    });
+    if (proof === 'unknown') {
+      const reason = outcome.status === 'unknown' ? outcome.reason : 'unknown';
+      return { status: 'unconfirmed', record: recorded, reason };
+    }
+    if (proof === 'gone' || proof === 'foreign') {
+      const current = this.deps.registry.read();
+      if (current !== null && current.pid === recorded.pid && current.distro === recorded.distro) {
+        this.deps.registry.clear();
+      }
+      this.deps.log.info(
+        `the recorded backend pid=${recorded.pid} on port ${recorded.port} is ${proof}; dropped its record`,
+      );
+      return { status: 'absent', record: null, reason: null };
+    }
+    return { status: 'owned', record: recorded, reason: null };
+  }
+
+  private unconfirmedBackendError(reason: string | null = null): ShellError {
+    const why = reason === null ? '' : ` (${reason})`;
+    return new ShellError(
+      'backend-lost',
+      'The saved backend could not be confirmed: it could not be checked, or it changed after the update window was filled, so nothing was stopped.',
+      `The app kept the saved ownership proof${why} and did not stop or replace the backend. Check the saved backend yourself and open the update window again.`,
+    );
   }
 
   /** Forget every fact about an attached backend in one place. */
@@ -695,6 +772,9 @@ export class Supervisor {
       );
     const config = this.deps.config();
     if (expected.distro !== config.distro || expected.distro !== this.distro()) throw stale();
+    // A snapshot captured while saved ownership was unresolved can never
+    // authorize a pause, even if a fresh probe would answer differently now.
+    if (expected.kind === 'unconfirmed') throw this.unconfirmedBackendError();
     if (expected.port !== this.port()) throw stale();
 
     if (expected.kind === 'attached') {
@@ -759,6 +839,14 @@ export class Supervisor {
     if (this.attached || this.owned || this.serverPid !== null || this.server !== null) throw stale();
     if (expected.pid !== null || expected.startTime !== null || expected.unit !== null) throw stale();
     if (expected.port !== config.port) throw stale();
+    // Use the same persisted-proof validation as cold startup. An unresolved
+    // record for this target blocks even when the configured port is free and
+    // keeps the original proof; a live recorded backend also invalidates the
+    // no-backend snapshot. Only a definite gone/foreign verdict clears it.
+    const persisted = await this.inspectPersistedBackend();
+    if (persisted.status === 'unconfirmed') throw this.unconfirmedBackendError(persisted.reason);
+    if (persisted.status === 'owned') throw stale();
+    if (this.attached || this.owned || this.serverPid !== null || this.server !== null) throw stale();
     if ((await this.deps.probePort(expected.port)) !== 'free') throw stale();
   }
 
@@ -773,7 +861,22 @@ export class Supervisor {
   suspendForUpdate(expected?: UpdateBackendIdentity): Promise<void> {
     return this.serial(async () => {
       if (this.pausedForUpdate || this.quitting) return;
-      if (expected !== undefined) await this.revalidateExpectedIdentity(expected);
+      if (expected !== undefined) {
+        await this.revalidateExpectedIdentity(expected);
+      } else if (!this.attached && !this.owned && this.serverPid === null && this.server === null) {
+        // The legacy no-argument call is also a serialized boundary: a saved
+        // backend proof that cannot be resolved must block the pause instead of
+        // becoming an implicit "no backend".
+        const persisted = await this.inspectPersistedBackend();
+        if (persisted.status === 'unconfirmed') throw this.unconfirmedBackendError(persisted.reason);
+        if (persisted.status === 'owned') {
+          throw new ShellError(
+            'backend-lost',
+            'A recorded backend is still running, so the update was not started.',
+            'Open the update window again and review the current commands.',
+          );
+        }
+      }
       this.pausedForUpdate = true;
       this.deps.log.info('supervisor paused for the console update');
       const stopped = await this.stopOwnedServer();
@@ -1077,40 +1180,28 @@ export class Supervisor {
       // fails closed with the proof preserved, never treated as permission to
       // start a replacement on a free port.
       let adoptedRecorded: OwnedServerRecord | null = null;
-      const recorded = this.deps.registry.read();
-      if (recorded !== null && recorded.distro === config.distro) {
-        const outcome = await this.probeProcessOutcome(config.distro, recorded.pid);
-        const proof = verifyOwnershipOutcome(outcome, {
-          port: recorded.port,
-          startTime: recorded.startTime,
-        });
-        if (proof === 'unknown') {
-          keepProof = true;
-          const reason = outcome.status === 'unknown' ? outcome.reason : 'unknown';
-          this.deps.log.warn(
-            `could not verify the recorded backend pid=${recorded.pid} on port ${recorded.port} (${reason}); keeping the ownership proof`,
-          );
-          throw new ShellError(
-            'backend-lost',
-            'The recorded backend could not be checked, so it was left running and not replaced.',
-            `WSL did not answer while the recorded backend was being checked (${reason}); no replacement backend was started.`,
-          );
-        }
-        if (proof === 'gone' || proof === 'foreign') {
-          const current = this.deps.registry.read();
-          if (current !== null && current.pid === recorded.pid && current.distro === recorded.distro) {
-            this.deps.registry.clear();
-          }
-          this.deps.log.info(
-            `the recorded backend pid=${recorded.pid} on port ${recorded.port} is ${proof}; dropped its record`,
-          );
-        } else {
-          // The process is alive and still ours. Serve on its recorded port until
-          // its listener answers instead of starting a second writer.
-          adoptedRecorded = recorded;
-          this.activePort = recorded.port;
-          this.deps.log.info(`found the app-owned backend pid=${recorded.pid} on port ${recorded.port}`);
-        }
+      const persisted = await this.inspectPersistedBackend();
+      if (persisted.status === 'unconfirmed' && persisted.record !== null) {
+        keepProof = true;
+        const recorded = persisted.record;
+        const reason = persisted.reason ?? 'unknown';
+        this.deps.log.warn(
+          `could not verify the recorded backend pid=${recorded.pid} on port ${recorded.port} (${reason}); keeping the ownership proof`,
+        );
+        throw new ShellError(
+          'backend-lost',
+          'The recorded backend could not be checked, so it was left running and not replaced.',
+          `WSL did not answer while the recorded backend was being checked (${reason}); no replacement backend was started.`,
+        );
+      }
+      if (persisted.status === 'owned' && persisted.record !== null) {
+        // The process is alive and still ours. Serve on its recorded port until
+        // its listener answers instead of starting a second writer.
+        adoptedRecorded = persisted.record;
+        this.activePort = persisted.record.port;
+        this.deps.log.info(
+          `found the app-owned backend pid=${persisted.record.pid} on port ${persisted.record.port}`,
+        );
       }
 
       const plan = this.isolationPlan(config);

@@ -90,8 +90,13 @@ pause flag:
   snapshot identity: for an attached backend the distribution, PID, start time, port,
   live process ownership and the live unit/scope from the cgroup, followed by a second
   process check; for an owned backend the PID, start time, port and a live ownership
-  probe; for no backend that no owned/attached process exists and the port is free.
-  Any mismatch or an unknown probe is refused before any pause, signal or stop;
+  probe; for no backend that no owned/attached process exists, no saved record for this
+  target is unresolved, and the port is free. A saved record whose process cannot be
+  confirmed is reported as unconfirmed ownership: the update window offers a copy-only
+  plan with no Run, and a pending or legacy no-backend snapshot is refused at the
+  serialized pause before anything is paused, signalled, stopped or cleared. Only a
+  definite gone/foreign probe clears the record; any mismatch or unknown probe is
+  refused before any pause, signal or stop;
 - the app stops the backend it started itself through the fail-closed
   `stopOwnedServer()` path — the console never kills a pid it did not start, and the
   plan no longer contains `kill <pid>; sleep 2`. Only an explicit probe proving the PID
@@ -123,9 +128,10 @@ which re-attaches to the restarted unit or starts an app-owned backend again. A 
 there is logged, not escalated — the owner already sees the console result.
 
 Only where the app can stop and start the backend itself does the button appear: an
-**app-owned** backend, **no backend**, or an attached backend with a discovered
-**system** unit. A hand-started backend and a **user** unit stay copy-only, because
-the app cannot stop them safely. A prefix that is not writable by the owner also stays
+**app-owned** backend, a **proven absent** backend, or an attached backend with a
+discovered **system** unit. A saved backend whose process could not be confirmed, a
+hand-started backend and a **user** unit stay copy-only, because the app cannot stop
+them safely. A prefix that is not writable by the owner also stays
 copy-only: its install line runs under `sudo`, while the package layout was proven only
 in the unprivileged context, so the app does not claim the target is proven after
 escalation.

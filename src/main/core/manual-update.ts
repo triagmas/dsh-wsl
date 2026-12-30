@@ -52,7 +52,7 @@ export interface ManualUpdateUnit {
 }
 
 /** How the backend serving the window is managed, from the supervisor's view. */
-export type ManualUpdateBackend = 'owned' | 'attached' | 'none';
+export type ManualUpdateBackend = 'owned' | 'attached' | 'unconfirmed' | 'none';
 
 export interface ManualUpdateInput {
   /** Read-only provenance of the executable in use, `null` when unknown. */
@@ -298,6 +298,22 @@ export function buildManualUpdatePlan(input: ManualUpdateInput): ManualUpdatePla
           : 'Quitting leaves the app-owned backend running. Stop that backend first, then run this command in a WSL terminal.') +
         rootNote(input.installation),
       runInConsole: input.installation.writable,
+    };
+  }
+
+  if (input.backend === 'unconfirmed') {
+    // A saved app-owned record is ownership proof even while its probe is
+    // unresolved. Without a confirmed process or confirmed absence the app
+    // cannot know whether the console would run beside a live backend, so it
+    // never pauses itself and never offers Run.
+    return {
+      installed,
+      state: 'pending',
+      commands: [install],
+      description:
+        'The saved backend could not be confirmed, so the app will not stop it or run the update in a console. Check that backend yourself, stop it if it is still running, then run this command in a WSL terminal.' +
+        rootNote(input.installation),
+      runInConsole: false,
     };
   }
 
