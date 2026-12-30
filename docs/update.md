@@ -94,9 +94,12 @@ pause flag:
   target is unresolved, and the port is free. A saved record whose process cannot be
   confirmed is reported as unconfirmed ownership: the update window offers a copy-only
   plan with no Run, and a pending or legacy no-backend snapshot is refused at the
-  serialized pause before anything is paused, signalled, stopped or cleared. Only a
-  definite gone/foreign probe clears the record; any mismatch or unknown probe is
-  refused before any pause, signal or stop;
+  serialized pause before anything is paused, signalled, stopped or cleared. The
+  record is re-read after the awaited probe: if it was replaced or removed while
+  being checked, the operation fails closed, preserves a replacement record and
+  never treats the target as absent. Only a definite gone/foreign probe for the
+  exact checked record clears it; any mismatch or unknown probe is refused before
+  any pause, signal or stop;
 - the app stops the backend it started itself through the fail-closed
   `stopOwnedServer()` path — the console never kills a pid it did not start, and the
   plan no longer contains `kill <pid>; sleep 2`. Only an explicit probe proving the PID
