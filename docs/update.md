@@ -1,4 +1,4 @@
-# DeepSeek Harness update: run it in a WSL console (issues #12, #17, beta.13, hardened in beta.14)
+# DeepSeek Harness update: manual commands and the optional WSL console (issues #12, #17; R1 update gate)
 
 DSH WSL does not update the installation itself. When a newer release is published,
 the footer pill opens a window that states the installed and the published version and
@@ -38,8 +38,9 @@ The script:
 6. when the list is `stop … install … start`, runs the **start line on every ordinary
    path** after a successful stop — normal exit and a failed install both end with the
    service started;
-7. traps `INT`, `TERM` and `HUP` and tries the same start line from the `EXIT` trap, so
-   `Ctrl-C` or a closed window does not skip it. That path is best effort, see below;
+7. traps `INT`, `TERM` and `HUP` and tries the same start line from the `EXIT` trap, so a
+   `Ctrl-C` keeps the console and can still trigger it. A closed Windows console can kill
+   `wsl.exe` before the trap runs, so that path is best effort, see below;
 8. exits with the first failing status, prints the exit code and the log path, then
    waits for **Enter** so the window stays open long enough to read. When the recovery
    start itself fails, the step-7 trap says the service is still stopped and prints the
@@ -66,10 +67,11 @@ reach a terminal — `Ctrl-C` keeps the window, and within the timestamp window 
 password is already cached.
 
 Once the window is gone, however, `sudo` has no TTY to ask for the password, and
-`systemctl start` fails. The script prints
+`systemctl start` fails; if the console was killed before the `EXIT` trap could run, no
+recovery start is attempted at all. When the script survives long enough it prints
 `Run this in a WSL terminal: sudo systemctl start <unit>` and the window says the
 backend is not running; the app keeps retrying, but it will not start a unit it does
-not own. **This is the one case the button cannot repair**, and it is why the window
+not own. **This is the main case the button cannot repair**, and it is why the window
 states the caveat before the owner clicks it.
 
 `eval "$(echo '<base64>' | base64 -d)"` carries the script into `bash -c`: base64
@@ -154,10 +156,11 @@ shows no command. A **downgrade is never offered**: when the published version i
 older than what is installed (prerelease, local build, channel change) the window
 says the installation is already newer.
 
-**Check again** runs a fresh read-only inspection. After a console run the window
-re-reads the installation and reports the console exit code, the installed version,
-the log path and, when the version did not move, the one line that installs the
-previous version again. Success is decided by the version read afterwards from the
+**Check again** runs a fresh read-only inspection and release lookup. After a console
+run the window re-reads the installation and reports the console exit code, the
+installed version, the log path and, when the snapshot knows both the previous
+installation and the target, the one line that installs the previous version again.
+Success is decided by the version read afterwards from the
 **exact executable and real path** the snapshot inspected — another `dsh` appearing
 first on `PATH` cannot make a failed update look successful. It is not decided by the
 exit code: a console the owner closed reports a signal, and npm can fail after writing.
@@ -185,13 +188,13 @@ The plan is built by the pure `buildManualUpdatePlan()` in
 
 | Situation | Commands | Console button |
 | --- | --- | --- |
-| the owner's systemd **system** unit runs the attached backend | `sudo systemctl stop <unit>`, `<manager> install -g @deepseek-ai/dsh@<version>`, `sudo systemctl start <unit>` | yes |
+| the owner's systemd **system** unit runs the attached backend | `sudo systemctl stop <unit>`, the exact install command below, `sudo systemctl start <unit>` | yes |
 | a **user** unit runs it | `systemctl --user stop <unit>`, install, `systemctl --user start <unit>` | no, copy-only |
 | the attached backend was started by hand | install only, plus "stop the backend by hand before running this command" | no |
 | the backend belongs to DSH WSL | install only — the app stops its own backend before the console runs | yes |
 | no backend is running | install only | yes |
 | the prefix is not writable by the owner | same commands with the install under `sudo env "PATH=$PATH" …` | no, copy-only (target under sudo is unproven) |
-| the manager is pnpm | `pnpm add -g @deepseek-ai/dsh@<version>` | as above (except an unwritable prefix) |
+| the manager is pnpm | `"<pnpmPath>" add -g --global-dir "<globalDir>" @deepseek-ai/dsh@<version>` | as above (except an unwritable prefix) |
 | the manager, installed version or target is unknown | no command, only an explanation | no |
 | the published version could not be checked | no command: the cached target is not presented as current | no |
 

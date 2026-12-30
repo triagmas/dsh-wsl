@@ -217,7 +217,10 @@ describe('installed version probe', () => {
       await writeFile(dsh, '#!/usr/bin/env node\nprocess.stdout.write("0.2.1-rc.5\\n");\n', 'utf8');
       await chmod(dsh, 0o755);
 
-      const env = { ...process.env, PATH: '/usr/bin:/bin' };
+      // GNU env localizes its diagnostic and may use typographic quotes under
+      // a non-C locale. Pin the fixture's own locale so this assertion checks
+      // the missing-node shebang failure, not the host's locale catalog.
+      const env = { ...process.env, PATH: '/usr/bin:/bin', LC_ALL: 'C' };
       const broken = spawnSync('/bin/sh', ['-c', 'exec "$0" --version', dsh], { env, encoding: 'utf8' });
       expect(broken.status).toBe(127);
       expect(`${broken.stderr}`).toContain("env: 'node': No such file or directory");
