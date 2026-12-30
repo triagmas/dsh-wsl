@@ -109,10 +109,12 @@ describe('start command construction', () => {
     expect(buildDshPathCheckArgs('Ubuntu', '/tmp/dsh')).toContain('/bin/test');
     expect(buildProbeProcessArgs('Ubuntu', 42)).toContain(PROBE_PROCESS_SCRIPT);
     expect(buildProbeProcessArgs('Ubuntu', 42).at(-1)).toBe('42');
-    expect(buildSignalArgs('Ubuntu', 42, 'TERM').at(-1)).toBe('42');
-    expect(buildSignalArgs('Ubuntu', 42, 'TERM').join(' ')).toContain('kill -s TERM');
+    const signalIdentity = { startTime: '918273', port: 3080 };
+    expect(buildSignalArgs('Ubuntu', 42, 'TERM', signalIdentity).at(-1)).toBe('42');
+    expect(buildSignalArgs('Ubuntu', 42, 'TERM', signalIdentity).join(' ')).toContain('kill -s TERM');
+    expect(buildSignalArgs('Ubuntu', 42, 'TERM', signalIdentity).join(' ')).toContain('start="$1"');
     // Only signals for a single validated PID; never a group or a distro-wide stop.
-    const all = [...buildSignalArgs('Ubuntu', 42, 'KILL'), ...buildStartServerArgs(base)].join(' ');
+    const all = [...buildSignalArgs('Ubuntu', 42, 'KILL', signalIdentity), ...buildStartServerArgs(base)].join(' ');
     expect(all).not.toMatch(/--shutdown|taskkill|pkill|killall|kill -\d/);
   });
 });

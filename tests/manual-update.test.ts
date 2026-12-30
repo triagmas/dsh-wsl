@@ -27,7 +27,7 @@ function installation(overrides: Partial<DshInstallation> = {}): DshInstallation
     prefix: '/home/triag/.npm-global',
     packageDir: '/home/triag/.npm-global/lib/node_modules/@deepseek-ai/dsh',
     writable: true,
-    npmPath: '/usr/bin/npm',
+    managerPath: '/usr/bin/npm',
     source: 'login-shell',
     foreignProcesses: 0,
     foreignPids: [],
@@ -98,14 +98,112 @@ describe('manual update commands', () => {
     ]);
   });
 
-  it('uses pnpm when pnpm owns the installation', () => {
+  it('uses the exact pnpm executable and its global directory', () => {
+    const prefix = '/home/dev/.local/share/pnpm/global/5/node_modules';
+    const pkg = `${prefix}/@deepseek-ai/dsh`;
     const plan = buildManualUpdatePlan({
-      installation: installation({ manager: 'pnpm', npmPath: null }),
+      installation: installation({
+        manager: 'pnpm',
+        managerPath: '/home/dev/.local/bin/pnpm',
+        path: '/home/dev/.local/bin/dsh',
+        prefix,
+        packageDir: pkg,
+        realPath: `${pkg}/bin/dsh.js`,
+      }),
       target: '0.2.2',
       backend: 'none',
       unit: null,
     });
-    expect(plan.commands).toEqual([`pnpm add -g ${DSH_PACKAGE}@0.2.2`]);
+    expect(plan.commands).toEqual([
+      `"/home/dev/.local/bin/pnpm" add -g --global-dir "/home/dev/.local/share/pnpm/global" ${DSH_PACKAGE}@0.2.2`,
+    ]);
+  });
+
+  it('never falls back to a bare package manager or the default prefix', () => {
+    const bad: Partial<DshInstallation>[] = [
+      { managerPath: null },
+      { managerPath: 'npm' },
+      { managerPath: '/usr/bin/npm; rm -rf /' },
+      { managerPath: '/usr/bin/npm --prefix /' },
+      { managerPath: '/usr/bin/./../bin/npm' },
+      { prefix: null },
+      { prefix: 'relative/prefix' },
+      { prefix: '/' },
+    ];
+    for (const overrides of bad) {
+      const plan = buildManualUpdatePlan({
+        installation: installation(overrides),
+        target: '0.2.2',
+        backend: 'owned',
+        unit: null,
+      });
+      expect(plan.state, JSON.stringify(overrides)).toBe('unknown');
+      expect(plan.commands, JSON.stringify(overrides)).toEqual([]);
+      expect(plan.description, JSON.stringify(overrides)).not.toContain('sudo');
+      expect(plan.description, JSON.stringify(overrides)).not.toContain('npm install');
+    }
+  });
+
+  it('refuses an installation whose package does not belong to the prefix', () => {
+    const bad: Partial<DshInstallation>[] = [
+      { packageDir: '/home/other/lib/node_modules/@deepseek-ai/dsh' },
+      { packageDir: '/home/triag/.npm-global/lib/node_modules/@deepseek-ai/other' },
+      { packageDir: null },
+      { realPath: '/home/triag/.npm-global/bin/dsh' },
+      { realPath: null as unknown as string },
+      { path: null as unknown as string },
+    ];
+    for (const overrides of bad) {
+      const plan = buildManualUpdatePlan({
+        installation: installation(overrides),
+        target: '0.2.2',
+        backend: 'none',
+        unit: null,
+      });
+      expect(plan.state, JSON.stringify(overrides)).toBe('unknown');
+      expect(plan.commands, JSON.stringify(overrides)).toEqual([]);
+    }
+  });
+
+  it('quotes absolute paths that contain spaces', () => {
+    const root = '/home/dev/My Tools';
+    const prefix = root;
+    const pkg = `${prefix}/lib/node_modules/@deepseek-ai/dsh`;
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        path: `${root}/bin/dsh`,
+        realPath: `${pkg}/bin/dsh.js`,
+        managerPath: '/opt/Node Tools/bin/npm',
+        prefix,
+        packageDir: pkg,
+      }),
+      target: '0.2.2',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.commands).toEqual([
+      `"/opt/Node Tools/bin/npm" install -g --prefix "${prefix}" ${DSH_PACKAGE}@0.2.2`,
+    ]);
+  });
+
+  it('refuses a pnpm prefix whose global directory cannot be derived', () => {
+    const prefix = '/home/dev/.local/share/pnpm/global/node_modules';
+    const pkg = `${prefix}/@deepseek-ai/dsh`;
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        manager: 'pnpm',
+        managerPath: '/usr/bin/pnpm',
+        prefix,
+        packageDir: pkg,
+        realPath: `${pkg}/bin/dsh.js`,
+      }),
+      target: '0.2.2',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+    expect(plan.description).toContain('pnpm');
   });
 
   it('never invents a unit for a backend started by hand', () => {
@@ -163,6 +261,58 @@ describe('manual update commands', () => {
     );
   });
 
+  it('does not offer console Run when the install target is only proven through sudo', () => {
+    const unit: ManualUpdateUnit = { scope: 'system', name: 'dsh-web.service' };
+    const npmInstall = `sudo env "PATH=$PATH" "/usr/bin/npm" install -g --prefix "/home/triag/.npm-global" ${DSH_PACKAGE}@0.2.2`;
+    const cases: { backend: 'owned' | 'attached' | 'none'; unit: ManualUpdateUnit | null; commands: string[] }[] = [
+      { backend: 'owned', unit: null, commands: [npmInstall] },
+      { backend: 'none', unit: null, commands: [npmInstall] },
+      { backend: 'attached', unit, commands: ['sudo systemctl stop dsh-web.service', npmInstall, 'sudo systemctl start dsh-web.service'] },
+    ];
+    for (const testCase of cases) {
+      const plan = buildManualUpdatePlan({
+        installation: installation({ writable: false }),
+        target: '0.2.2',
+        backend: testCase.backend,
+        unit: testCase.unit,
+      });
+      const label = `${testCase.backend}/${testCase.unit?.scope ?? 'none'}`;
+      expect(plan.state, label).toBe('pending');
+      expect(plan.commands, label).toEqual(testCase.commands);
+      expect(plan.runInConsole, label).toBe(false);
+      expect(plan.description, label).toContain('needs root');
+      expect(plan.description, label).toMatch(/Run in console is unavailable/i);
+      expect(plan.description, label).toContain('WSL terminal');
+      expect(plan.description, label).not.toContain('app pauses itself');
+      expect(plan.description, label).not.toContain('The app stops its own backend before running this in the console');
+    }
+  });
+
+  it('does not offer console Run for a privilege-escalated pnpm install', () => {
+    const prefix = '/usr/local/share/pnpm/global/5/node_modules';
+    const pkg = `${prefix}/@deepseek-ai/dsh`;
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        manager: 'pnpm',
+        managerPath: '/usr/bin/pnpm',
+        path: '/usr/local/bin/dsh',
+        prefix,
+        packageDir: pkg,
+        realPath: `${pkg}/bin/dsh.js`,
+        writable: false,
+      }),
+      target: '0.2.2',
+      backend: 'owned',
+      unit: null,
+    });
+    expect(plan.commands).toEqual([
+      `sudo env "PATH=$PATH" "/usr/bin/pnpm" add -g --global-dir "/usr/local/share/pnpm/global" ${DSH_PACKAGE}@0.2.2`,
+    ]);
+    expect(plan.runInConsole).toBe(false);
+    expect(plan.description).toMatch(/Run in console is unavailable/i);
+    expect(plan.description).toContain('needs root');
+  });
+
   it('offers the console only where the app can stop and start the backend itself', () => {
     const plan = (backend: 'owned' | 'attached' | 'none', unit: ManualUpdateUnit | null) =>
       buildManualUpdatePlan({ installation: installation(), target: '0.2.2', backend, unit, });
@@ -184,6 +334,21 @@ describe('manual update commands', () => {
     });
     expect(plan.commands).toEqual([`"/usr/bin/npm" install -g --prefix "/home/triag/.npm-global" ${DSH_PACKAGE}@0.2.2`]);
     expect(plan.description).toContain('No backend is running');
+  });
+
+  it('blocks console Run when a saved backend could not be confirmed', () => {
+    const plan = buildManualUpdatePlan({
+      installation: installation(),
+      target: '0.2.2',
+      backend: 'unconfirmed',
+      unit: null,
+    });
+    expect(plan.state).toBe('pending');
+    expect(plan.commands).toEqual([`"/usr/bin/npm" install -g --prefix "/home/triag/.npm-global" ${DSH_PACKAGE}@0.2.2`]);
+    expect(plan.runInConsole).toBe(false);
+    expect(plan.description).toMatch(/saved backend could not be confirmed/i);
+    expect(plan.description).toContain('WSL terminal');
+    expect(plan.description).not.toContain('No backend is running');
   });
 
   it('drops a unit name that does not pass the guard', () => {
@@ -261,4 +426,98 @@ describe('manual update commands', () => {
     expect(plan.state).toBe('unknown');
     expect(plan.commands).toEqual([]);
   });
+
+  it('refuses an npm package under prefix/node_modules because the command targets prefix/lib/node_modules', () => {
+    const prefix = '/home/triag/.npm-global';
+    const wrongPkg = `${prefix}/node_modules/@deepseek-ai/dsh`;
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        prefix,
+        packageDir: wrongPkg,
+        realPath: `${wrongPkg}/bin/dsh.js`,
+        path: `${prefix}/node_modules/.bin/dsh`,
+      }),
+      target: '0.2.2',
+      backend: 'owned',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+    expect(plan.description).toContain('package directory');
+  });
+
+  it('accepts the canonical npm package root and escalates an unwritable prefix', () => {
+    const prefix = '/usr/local';
+    const pkg = `${prefix}/lib/node_modules/@deepseek-ai/dsh`;
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        prefix,
+        packageDir: pkg,
+        realPath: `${pkg}/bin/dsh.js`,
+        path: `${prefix}/bin/dsh`,
+        writable: false,
+      }),
+      target: '0.2.2',
+      backend: 'owned',
+      unit: null,
+    });
+    expect(plan.state).toBe('pending');
+    expect(plan.commands).toEqual([
+      `sudo env "PATH=$PATH" "/usr/bin/npm" install -g --prefix "${prefix}" ${DSH_PACKAGE}@0.2.2`,
+    ]);
+  });
+
+  it('refuses a manager binary that is not the manager it claims to be', () => {
+    for (const managerPath of ['/usr/bin/python3', '/usr/bin/npm-other', '/usr/bin/pnpm']) {
+      const plan = buildManualUpdatePlan({
+        installation: installation({ managerPath }),
+        target: '0.2.2',
+        backend: 'none',
+        unit: null,
+      });
+      expect(plan.state, managerPath).toBe('unknown');
+      expect(plan.commands, managerPath).toEqual([]);
+    }
+  });
+
+  it('escalates a canonical pnpm prefix when the global directory is unwritable', () => {
+    const prefix = '/usr/local/share/pnpm/global/5/node_modules';
+    const pkg = `${prefix}/@deepseek-ai/dsh`;
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        manager: 'pnpm',
+        managerPath: '/usr/bin/pnpm',
+        path: '/usr/local/bin/dsh',
+        prefix,
+        packageDir: pkg,
+        realPath: `${pkg}/bin/dsh.js`,
+        writable: false,
+      }),
+      target: '0.2.2',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('pending');
+    expect(plan.commands).toEqual([
+      `sudo env "PATH=$PATH" "/usr/bin/pnpm" add -g --global-dir "/usr/local/share/pnpm/global" ${DSH_PACKAGE}@0.2.2`,
+    ]);
+  });
+
+  it('refuses a pnpm package that is not directly under the reported root', () => {
+    const prefix = '/home/dev/.local/share/pnpm/global/5/node_modules';
+    const plan = buildManualUpdatePlan({
+      installation: installation({
+        manager: 'pnpm',
+        managerPath: '/usr/bin/pnpm',
+        prefix,
+        packageDir: `${prefix}/node_modules/@deepseek-ai/dsh`,
+      }),
+      target: '0.2.2',
+      backend: 'none',
+      unit: null,
+    });
+    expect(plan.state).toBe('unknown');
+    expect(plan.commands).toEqual([]);
+  });
+
 });

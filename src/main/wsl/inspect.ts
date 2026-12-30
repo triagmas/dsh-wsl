@@ -10,9 +10,7 @@ import { ArgumentError, assertDistroName } from './args.js';
 import { isValidRuntimeBinary } from '../core/isolation.js';
 import { DSH_PACKAGE } from '../core/manual-update.js';
 import { INSPECT_MARKER } from '../core/dsh-locate.js';
-
-/** Absolute POSIX path with the strict charset used everywhere else. */
-const SAFE_PATH = /^\/[A-Za-z0-9._~/@+-]*$/;
+import { isQuotablePath } from '../core/safe-path.js';
 
 /**
  * Self-identifying text embedded in the script that scans `/proc`.
@@ -24,7 +22,7 @@ const SAFE_PATH = /^\/[A-Za-z0-9._~/@+-]*$/;
 const SELF_MARKER = '__dsh_wsl_self__';
 
 function assertAbsolutePath(value: unknown): string {
-  if (typeof value !== 'string' || !SAFE_PATH.test(value) || value.split('/').includes('..')) {
+  if (!isQuotablePath(value)) {
     throw new ArgumentError('invalid-absolute-path');
   }
   return value;
@@ -70,13 +68,82 @@ const FOREIGN_HELPER = [
   '}',
 ].join('\n');
 
-/** npm lookup order for the distribution's own npm (no private copy). */
-const NPM_LOOKUP = [
-  'npm_bin=""',
+/** Package-manager discovery used by the read-only inspection script. */
+const MANAGER_HELPERS = [
+  'manager="unknown"; prefix=""; pkg=""; managerbin="-"; npm_bin=""; pnpm_bin=""',
+  'try_npm() {',
+  'c="$1"',
+  '[ -n "$c" ] && [ -x "$c" ] || return 1',
+  'pout="$("$c" prefix -g 2>/dev/null)"; pstatus=$?',
+  '[ "$pstatus" -eq 0 ] || return 1',
+  'p="$(printf "%s" "$pout" | tr -d "\\r" | tail -n 1)"',
+  'case "$p" in /*) ;; *) return 1 ;; esac',
+  '[ -n "$npm_bin" ] || npm_bin="$c"',
+  'preal="$(cd "$p" 2>/dev/null && pwd -P)" || preal="$p"',
+  // Prove the exact target of `"$c" install -g --prefix "$p"`: POSIX npm
+  // reports its global root for those parameters as `$p/lib/node_modules`.
+  // Anything else (including the old `$p/node_modules` guess) is ambiguous.
+  'rootout="$("$c" root -g --prefix "$p" 2>/dev/null)"; rootstatus=$?',
+  '[ "$rootstatus" -eq 0 ] || return 1',
+  'root="$(printf "%s" "$rootout" | tr -d "\\r" | tail -n 1)"',
+  'case "$root" in /*) ;; *) return 1 ;; esac',
+  'rootreal="$(cd "$root" 2>/dev/null && pwd -P)" || rootreal="$root"',
+  '[ "$rootreal" = "$preal/lib/node_modules" ] || return 1',
+  `cand="$preal/lib/node_modules/${DSH_PACKAGE}"`,
+  '[ -d "$cand" ] || return 1',
+  'creal="$(cd "$cand" 2>/dev/null && pwd -P)" || creal="$cand"',
+  'case "$real" in "$creal"/*) manager="npm"; prefix="$preal"; pkg="$creal"; managerbin="$c"; return 0 ;; esac',
+  'return 1',
+  '}',
+  'scan_npm() {',
   'for c in "$HOME/.local/bin/npm" /usr/local/bin/npm /usr/bin/npm /bin/npm; do',
-  'if [ -x "$c" ]; then npm_bin="$c"; break; fi',
+  'try_npm "$c" && return 0',
   'done',
-  'if [ -z "$npm_bin" ] && command -v npm >/dev/null 2>&1; then npm_bin="$(command -v npm)"; fi',
+  'oldifs="$IFS"; IFS=:; set -f',
+  'for dir in $PATH; do',
+  'if [ -n "$dir" ]; then try_npm "$dir/npm" && { IFS="$oldifs"; set +f; return 0; }; fi',
+  'done',
+  'IFS="$oldifs"; set +f',
+  'return 1',
+  '}',
+  'try_pnpm() {',
+  'c="$1"',
+  '[ -n "$c" ] && [ -x "$c" ] || return 1',
+  'pout="$("$c" root -g 2>/dev/null)"; pstatus=$?',
+  '[ "$pstatus" -eq 0 ] || return 1',
+  'p="$(printf "%s" "$pout" | tr -d "\\r" | tail -n 1)"',
+  'case "$p" in /*) ;; *) return 1 ;; esac',
+  '[ -n "$pnpm_bin" ] || pnpm_bin="$c"',
+  'proot="$(cd "$p" 2>/dev/null && pwd -P)" || proot="$p"',
+  // The install line passes `--global-dir <G>`. The exact same command must
+  // resolve that directive back to the reported root; an empty or different
+  // answer is ambiguous and is never attributed to pnpm.
+  'case "$proot" in */node_modules) ;; *) return 1 ;; esac',
+  'gdir="$(printf "%s" "$proot" | sed -n "s|^\\(/.*\\)/[0-9][0-9]*/node_modules$|\\1|p")"',
+  '[ -n "$gdir" ] || return 1',
+  'checkout="$("$c" --config.global-dir="$gdir" root -g 2>/dev/null)"; checkstatus=$?',
+  '[ "$checkstatus" -eq 0 ] || return 1',
+  'check="$(printf "%s" "$checkout" | tr -d "\\r" | tail -n 1)"',
+  'case "$check" in /*) ;; *) return 1 ;; esac',
+  'checkreal="$(cd "$check" 2>/dev/null && pwd -P)" || checkreal="$check"',
+  '[ "$checkreal" = "$proot" ] || return 1',
+  `cand="$proot/${DSH_PACKAGE}"`,
+  '[ -d "$cand" ] || return 1',
+  'creal="$(cd "$cand" 2>/dev/null && pwd -P)" || creal="$cand"',
+  'case "$real" in "$creal"/*) manager="pnpm"; prefix="$proot"; pkg="$creal"; managerbin="$c"; return 0 ;; esac',
+  'return 1',
+  '}',
+  'scan_pnpm() {',
+  'for c in "$HOME/.local/bin/pnpm" /usr/local/bin/pnpm /usr/bin/pnpm /bin/pnpm; do',
+  'try_pnpm "$c" && return 0',
+  'done',
+  'oldifs="$IFS"; IFS=:; set -f',
+  'for dir in $PATH; do',
+  'if [ -n "$dir" ]; then try_pnpm "$dir/pnpm" && { IFS="$oldifs"; set +f; return 0; }; fi',
+  'done',
+  'IFS="$oldifs"; set +f',
+  'return 1',
+  '}',
 ].join('\n');
 
 /**
@@ -86,6 +153,15 @@ const NPM_LOOKUP = [
  * `$2` = node (or `-`), `$3` = app-owned PID to exclude (`-`). Every line is a
  * marker followed by one `key=value` pair; unknown values are printed as `-`.
  * Exit code 64 means a malformed argument, never a partial mutation.
+ *
+ * The manager is attributed only when the resolved executable lives inside the
+ * canonical package directory for the exact manager binary and prefix the
+ * install command will use: `npm root -g --prefix <prefix>` must prove
+ * `<prefix>/lib/node_modules` for npm, and pnpm's own global root must match
+ * the derived `--global-dir`. A known fallback global prefix for npm (issue #55)
+ * is accepted only after the same proof for that candidate. The reporting
+ * manager binary, prefix and package directory are printed together so the plan
+ * can check exact containment before naming a command.
  */
 export const INSPECT_SCRIPT = [
   'set -u',
@@ -136,50 +212,47 @@ export const INSPECT_SCRIPT = [
   `printf "%s version=%s\\n" "${INSPECT_MARKER}" "$ver"`,
   `printf "%s loginreal=%s\\n" "${INSPECT_MARKER}" "$loginreal"`,
   `printf "%s loginversion=%s\\n" "${INSPECT_MARKER}" "$loginversion"`,
-  NPM_LOOKUP,
-  '[ -n "$npm_bin" ] || npm_bin="-"',
-  `printf "%s npm=%s\\n" "${INSPECT_MARKER}" "$npm_bin"`,
-  'prefix=""; pkg=""; manager="unknown"',
-  'if [ "$npm_bin" != "-" ]; then',
-  'p="$("$npm_bin" prefix -g 2>/dev/null | tr -d "\\r" | tail -n 1)"',
-  'case "$p" in /*) prefix="$p" ;; esac',
-  'fi',
-  'if [ -n "$prefix" ]; then',
-  'for layout in lib/node_modules node_modules; do',
-  `cand="$prefix/$layout/${DSH_PACKAGE}"`,
-  'if [ -d "$cand" ]; then',
-  'creal="$(cd "$cand" && pwd -P 2>/dev/null)" || creal="$cand"',
-  'case "$real" in "$creal"/*) manager="npm"; pkg="$creal"; break ;; esac',
-  'fi',
-  'done',
-  'fi',
+  MANAGER_HELPERS,
+  'scan_npm || true',
+  // The manager that reported the package root wins: pnpm is checked before the
+  // issue #55 fallback, so an authoritative pnpm root is never guessed over by
+  // the known npm prefixes.
+  'if [ "$manager" = "unknown" ]; then scan_pnpm || true; fi',
   // Issue #55: the npm prefix is not always the prefix the package sits in. A
   // Node.js reinstall (a bundled npm under ~/.local/node, a distro switch) moves
-  // `npm prefix -g` away from an installation that npm still owns globally.
-  // The known global prefixes are tried next; a candidate only counts when the
+  // `npm prefix -g` away from an installation that npm still owns globally. The
+  // known global prefixes are tried next; a candidate only counts when the
   // resolved executable really lives inside its package directory, so a stray
   // package elsewhere never becomes an ownership claim.
-  'if [ "$manager" = "unknown" ] && [ "$npm_bin" != "-" ]; then',
+  'if [ "$manager" = "unknown" ] && [ -n "$npm_bin" ]; then',
   'for cand_prefix in "$HOME/.local" "/usr/local" "$HOME/.npm-global" "/usr"; do',
-  'for layout in lib/node_modules node_modules; do',
-  `cand="$cand_prefix/$layout/${DSH_PACKAGE}"`,
+  '[ -d "$cand_prefix" ] || continue',
+  'preal="$(cd "$cand_prefix" 2>/dev/null && pwd -P)" || preal="$cand_prefix"',
+  // Issue #55 fallback: only a target the exact npm binary proves for the
+  // candidate prefix (canonical `<prefix>/lib/node_modules`) is accepted.
+  'rootout="$("$npm_bin" root -g --prefix "$cand_prefix" 2>/dev/null)"; rootstatus=$?',
+  '[ "$rootstatus" -eq 0 ] || continue',
+  'root="$(printf "%s" "$rootout" | tr -d "\\r" | tail -n 1)"',
+  'case "$root" in /*) ;; *) continue ;; esac',
+  'rootreal="$(cd "$root" 2>/dev/null && pwd -P)" || rootreal="$root"',
+  '[ "$rootreal" = "$preal/lib/node_modules" ] || continue',
+  `cand="$preal/lib/node_modules/${DSH_PACKAGE}"`,
   '[ -d "$cand" ] || continue',
-  'creal="$(cd "$cand" && pwd -P 2>/dev/null)" || creal="$cand"',
-  'case "$real" in "$creal"/*) manager="npm"; prefix="$cand_prefix"; pkg="$creal"; break 2 ;; esac',
+  'creal="$(cd "$cand" 2>/dev/null && pwd -P)" || creal="$cand"',
+  'case "$real" in "$creal"/*) manager="npm"; prefix="$preal"; pkg="$creal"; managerbin="$npm_bin"; break ;; esac',
   'done',
-  'done',
-  'fi',
-  'if [ "$manager" = "unknown" ] && command -v pnpm >/dev/null 2>&1; then',
-  'proot="$(pnpm root -g 2>/dev/null | tr -d "\\r" | tail -n 1)"',
-  'case "$proot" in /*) case "$real" in "$proot"/*) manager="pnpm"; prefix="$proot"; pkg="$proot" ;; esac ;; esac',
   'fi',
   'writable=no',
-  'if [ "$manager" = "npm" ] && [ -n "$prefix" ]; then',
-  'if [ -w "$prefix" ] && { [ ! -d "$prefix/lib/node_modules" ] || [ -w "$prefix/lib/node_modules" ]; }; then writable=yes; fi',
+  'if [ "$manager" = "npm" ] && [ -n "$prefix" ] && [ -w "$prefix" ]; then',
+  'writable=yes',
+  'if [ -d "$prefix/lib/node_modules" ] && [ ! -w "$prefix/lib/node_modules" ]; then writable=no; fi',
   'fi',
+  'if [ "$manager" = "pnpm" ] && [ -n "$prefix" ] && [ -w "$prefix" ] && [ -w "${prefix%/*}" ]; then writable=yes; fi',
   '[ -n "$prefix" ] || prefix="-"',
   '[ -n "$pkg" ] || pkg="-"',
+  '[ -n "$managerbin" ] || managerbin="-"',
   `printf "%s manager=%s\\n" "${INSPECT_MARKER}" "$manager"`,
+  `printf "%s managerbin=%s\\n" "${INSPECT_MARKER}" "$managerbin"`,
   `printf "%s prefix=%s\\n" "${INSPECT_MARKER}" "$prefix"`,
   `printf "%s package=%s\\n" "${INSPECT_MARKER}" "$pkg"`,
   `printf "%s writable=%s\\n" "${INSPECT_MARKER}" "$writable"`,
@@ -201,8 +274,11 @@ export interface InspectRequest {
 
 function appRootArg(value: string): string {
   if (value === '') return '-';
-  if (!SAFE_PATH.test(value) && !value.startsWith('~/')) throw new ArgumentError('invalid-app-root');
-  if (/[\0\r\n]/.test(value) || value.split('/').includes('..')) throw new ArgumentError('invalid-app-root');
+  if (value.startsWith('~/')) {
+    if (!isQuotablePath(`/${value.slice(2)}`)) throw new ArgumentError('invalid-app-root');
+    return value;
+  }
+  if (!isQuotablePath(value)) throw new ArgumentError('invalid-app-root');
   return value;
 }
 

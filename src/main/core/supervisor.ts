@@ -8,16 +8,17 @@ import type { AppConfig, LifecycleState, ShellStatus } from '../../shared/types.
 import type { ManagedBackend } from '../wsl/managed.js';
 import { LOOPBACK_HOST } from '../../shared/types.js';
 import { parseStartupLine, parseTokenUrl, buildOrigin } from '../backend/urls.js';
-import type { ProcessProbe } from '../wsl/output.js';
+import type { ProcessProbe, ProcessProbeOutcome, SignalOutcome } from '../wsl/output.js';
 import type { Logger } from './logger.js';
 import type { ExternalBackendStore } from './external.js';
 import type { RegistryStore } from './registry.js';
 import { Lifecycle, backoffDelay } from './lifecycle.js';
-import { verifyOwnership, type OwnedServerRecord } from './ownership.js';
+import { verifyOwnership, verifyOwnershipOutcome, type OwnershipClassification, type OwnedServerRecord } from './ownership.js';
 import { classifyPortSituation, type PortState } from './port.js';
 import { sanitizeOptional } from './display.js';
 import { buildIsolationPlan, isolationRootArg, resolveLaunchWorkspace, type IsolationPlan } from './isolation.js';
 import type { SharedDshReport } from './dsh-locate.js';
+import type { UpdateBackendIdentity } from './update-target.js';
 
 /**
  * How many ports above the configured one an app-owned backend may use while the
@@ -49,16 +50,38 @@ function isFallbackPort(port: number, base: number): boolean {
 export interface ExitInfo {
   code: number | null;
   signal: string | null;
+  /**
+   * Present and true only when the launcher itself gave explicit evidence that
+   * no Linux backend was started: the `wsl.exe` spawn was confirmed failed (no
+   * child PID ever existed), or the wrapper exited with one of its documented
+   * pre-`exec` failure statuses before it announced a PID. A launcher close on
+   * its own (including a disconnect or a close caused by `stop()`) and a
+   * post-spawn child error are not such evidence.
+   */
+  startupFailed?: boolean;
 }
 
 export interface ServerHandle {
-  /** Resolves once the wrapper announced the Linux PID. */
+  /**
+   * Resolves with the Linux PID the wrapper announced, or `null` when the
+   * launcher ended without announcing one. `null` alone is not proof of a
+   * failed startup; see `ExitInfo.startupFailed`.
+   */
   pid: Promise<number | null>;
   /** Lines already emitted, so late subscribers never miss the URL line. */
   lines(): string[];
   onLine(listener: (line: string) => void): () => void;
+  /**
+   * Windows-side lifecycle of this launcher (`wsl.exe`): resolves when the
+   * child process closes or cannot be spawned. It is not a probe of the Linux
+   * backend process; after `stop()` it only reports that the launcher ended.
+   * Proof about the backend comes only from `probeProcess`.
+   */
   exited: Promise<ExitInfo>;
-  /** Terminates the Windows-side `wsl.exe` launcher. */
+  /**
+   * Terminates the Windows-side `wsl.exe` launcher. This does not prove that
+   * the Linux backend exited, even when the launcher's close follows the call.
+   */
   stop(): Promise<void>;
   stderrTail(): string;
 }
@@ -110,7 +133,7 @@ export interface WslGateway {
   /** Create the isolated data directories below the validated root. */
   prepareIsolation(distro: string, root: string): Promise<void>;
   startServer(request: StartServerRequest): ServerHandle;
-  probeProcess(distro: string, pid: number): Promise<ProcessProbe | null>;
+  probeProcess(distro: string, pid: number): Promise<ProcessProbeOutcome>;
   /**
    * PID of the process listening on one TCP port inside the distribution, or
    * `null` when it cannot be resolved. Read-only; used to verify a backend the
@@ -148,7 +171,63 @@ export interface WslGateway {
     unit: string;
     invocationId: string;
   }): Promise<string | null>;
-  signal(distro: string, pid: number, signal: 'TERM' | 'KILL'): Promise<void>;
+  signal(
+    distro: string,
+    pid: number,
+    signal: 'TERM' | 'KILL',
+    identity: { startTime: string; port: number },
+  ): Promise<SignalOutcome>;
+}
+
+/** Result of the fail-closed stop protocol. */
+export type StopOutcome =
+  | { status: 'stopped' }
+  | { status: 'gone' }
+  | { status: 'foreign' }
+  | { status: 'unknown'; reason: string }
+  | { status: 'failed'; reason: string };
+
+/**
+ * Result of checking the persisted ownership proof for the current target.
+ *
+ * `unconfirmed` preserves whatever target record is current after the probe: an
+ * inconclusive probe proves neither that the backend is absent nor that it can
+ * be stopped, and a record replaced or removed during the probe is never
+ * cleared. `absent` is returned only when no record exists for this target or a
+ * definite gone/foreign verdict cleared the exact record that was checked.
+ */
+interface PersistedBackendInspection {
+  status: 'absent' | 'owned' | 'unconfirmed';
+  record: OwnedServerRecord | null;
+  reason: string | null;
+  /** True when the target record was replaced or removed during the probe. */
+  changed: boolean;
+}
+
+function isSafeStop(outcome: StopOutcome): boolean {
+  return outcome.status !== 'unknown' && outcome.status !== 'failed';
+}
+
+function sameUnit(
+  left: { scope: 'system' | 'user'; name: string } | null,
+  right: { scope: 'system' | 'user'; name: string } | null,
+): boolean {
+  if (left === null || right === null) return left === right;
+  return left.scope === right.scope && left.name === right.name;
+}
+
+/** Full equality of two persisted ownership records. */
+function sameOwnedServerRecord(left: OwnedServerRecord, right: OwnedServerRecord): boolean {
+  return (
+    left.presetId === right.presetId &&
+    left.distro === right.distro &&
+    left.port === right.port &&
+    left.pid === right.pid &&
+    left.startTime === right.startTime &&
+    left.workspace === right.workspace &&
+    left.startedAt === right.startedAt &&
+    left.appVersion === right.appVersion
+  );
 }
 
 export interface WebClient {
@@ -257,6 +336,28 @@ export class Supervisor {
   private attached = false;
   /** Pid of the attached backend: needed to find the unit that owns it. */
   private attachedPid: number | null = null;
+  /**
+   * Exit reported by the launcher of the current start before `stop()` was
+   * requested. A launch that exits on its own before a PID is observed is a
+   * proven failed launch (the wrapper did not reach the Linux backend); a close
+   * that follows `stop()` is only the Windows launcher ending and is not proof.
+   */
+  private launchExit: ExitInfo | null = null;
+  /**
+   * True once `stop()` was requested for the current launcher. Exit events
+   * observed after that point are the stop's own launcher close and must never
+   * be recorded as `launchExit` or reused on Retry.
+   */
+  private launchStopRequested = false;
+  /**
+   * Identity of the attached backend captured when it was verified. The update
+   * window binds these fields and the serialized pause revalidates them live
+   * before any console update can run.
+   */
+  private attachedStartTime: string | null = null;
+  private attachedDistro: string | null = null;
+  private attachedPort: number | null = null;
+  private attachedUnit: { scope: 'system' | 'user'; name: string } | null = null;
 
   /**
    * Windows pid of the session holding the distribution open while attached.
@@ -364,6 +465,125 @@ export class Supervisor {
     return this.owned ? this.serverPid : null;
   }
 
+  /**
+   * Identity of the backend process this supervisor would stop.
+   *
+   * The console update captures this into its immutable target snapshot and
+   * passes it back to `suspendForUpdate`, so a backend replaced after the window
+   * was filled is never stopped by stale confirmation.
+   */
+  backendIdentity(): UpdateBackendIdentity {
+    const distro = this.distro();
+    if (this.attached) {
+      return {
+        kind: 'attached',
+        distro: this.attachedDistro ?? distro,
+        pid: this.attachedPid,
+        startTime: this.attachedStartTime,
+        port: this.attachedPort ?? this.port(),
+        unit: this.attachedUnit === null ? null : { ...this.attachedUnit },
+      };
+    }
+    if (this.owned || this.serverPid !== null) {
+      return {
+        kind: 'owned',
+        distro,
+        pid: this.serverPid,
+        startTime: this.serverStartTime,
+        port: this.port(),
+        unit: null,
+      };
+    }
+    // A saved record for this target is ownership proof even when no process is
+    // confirmed in memory. Reporting `none` here would let update capture offer
+    // a no-backend console beside a possibly live backend.
+    const recorded = this.persistedRecordForCurrentTarget();
+    if (recorded !== null) {
+      return {
+        kind: 'unconfirmed',
+        distro,
+        pid: recorded.pid,
+        startTime: recorded.startTime,
+        port: recorded.port,
+        unit: null,
+      };
+    }
+    return { kind: 'none', distro, pid: null, startTime: null, port: this.port(), unit: null };
+  }
+
+  /** Persisted app-owned record for the current target distribution, if any. */
+  private persistedRecordForCurrentTarget(): OwnedServerRecord | null {
+    const recorded = this.deps.registry.read();
+    return recorded !== null && recorded.distro === this.distro() ? recorded : null;
+  }
+
+  /**
+   * Verify the persisted ownership proof for the current target.
+   *
+   * Cold startup and the serialized update boundary share this classification:
+   * an unknown probe keeps the original record as `unconfirmed` and never
+   * clears it; only a definite gone/foreign verdict clears the record that was
+   * checked, and an owned process is reported as such. The record is re-read
+   * after the awaited probe: if it was replaced or removed while being checked,
+   * the result is `unconfirmed` for the new state, and the replacement record is
+   * never cleared or silently treated as absent. A record for another
+   * distribution is left untouched and is not proof for this target.
+   */
+  private async inspectPersistedBackend(): Promise<PersistedBackendInspection> {
+    const recorded = this.persistedRecordForCurrentTarget();
+    if (recorded === null) return { status: 'absent', record: null, reason: null, changed: false };
+    const outcome = await this.probeProcessOutcome(recorded.distro, recorded.pid);
+    const proof = verifyOwnershipOutcome(outcome, {
+      port: recorded.port,
+      startTime: recorded.startTime,
+    });
+    const current = this.persistedRecordForCurrentTarget();
+    if (current === null || !sameOwnedServerRecord(current, recorded)) {
+      return {
+        status: 'unconfirmed',
+        record: current,
+        reason:
+          current === null
+            ? 'the saved record was removed while it was being checked'
+            : 'the saved record changed while it was being checked',
+        changed: true,
+      };
+    }
+    if (proof === 'unknown') {
+      const reason = outcome.status === 'unknown' ? outcome.reason : 'unknown';
+      return { status: 'unconfirmed', record: recorded, reason, changed: false };
+    }
+    if (proof === 'gone' || proof === 'foreign') {
+      // No await between the re-read above and this clear: the record cleared is
+      // the exact record whose process was just checked.
+      this.deps.registry.clear();
+      this.deps.log.info(
+        `the recorded backend pid=${recorded.pid} on port ${recorded.port} is ${proof}; dropped its record`,
+      );
+      return { status: 'absent', record: null, reason: null, changed: false };
+    }
+    return { status: 'owned', record: recorded, reason: null, changed: false };
+  }
+
+  private unconfirmedBackendError(reason: string | null = null): ShellError {
+    const why = reason === null ? '' : ` (${reason})`;
+    return new ShellError(
+      'backend-lost',
+      'The saved backend could not be confirmed: it could not be checked, or it changed after the update window was filled, so nothing was stopped.',
+      `The app refused to stop or replace any backend${why}. Check the saved backend yourself and open the update window again.`,
+    );
+  }
+
+  /** Forget every fact about an attached backend in one place. */
+  private clearAttachedBackend(): void {
+    this.attached = false;
+    this.attachedPid = null;
+    this.attachedStartTime = null;
+    this.attachedDistro = null;
+    this.attachedPort = null;
+    this.attachedUnit = null;
+  }
+
   get state(): LifecycleState {
     return this.lifecycle.state;
   }
@@ -462,7 +682,11 @@ export class Supervisor {
       }
       this.attempt = 0;
       this.setState('RECOVERING', 'Restarting DeepSeek Harness');
-      await this.stopOwnedServer();
+      const stopped = await this.stopOwnedServer();
+      if (!isSafeStop(stopped)) {
+        this.fail(this.stopFailureError(stopped));
+        return;
+      }
       await this.bringUp();
     });
   }
@@ -562,6 +786,102 @@ export class Supervisor {
   }
 
   /**
+   * Re-check the complete backend identity in the same serialized operation
+   * that pauses the supervisor, before any side effect.
+   *
+   * A cached field comparison is not enough: an attached backend can change its
+   * unit, scope, distro or start time while the window is open, and a probe
+   * timeout is "unknown", not "still the same". Every refusal happens before
+   * `pausedForUpdate` is set, so no console can launch from a stale confirmation.
+   */
+  private async revalidateExpectedIdentity(expected: UpdateBackendIdentity): Promise<void> {
+    const stale = (): ShellError =>
+      new ShellError(
+        'backend-lost',
+        'The backend changed after the update window was filled, so nothing was stopped.',
+        'Open the update window again and review the current commands.',
+      );
+    const config = this.deps.config();
+    if (expected.distro !== config.distro || expected.distro !== this.distro()) throw stale();
+    // A snapshot captured while saved ownership was unresolved can never
+    // authorize a pause, even if a fresh probe would answer differently now.
+    if (expected.kind === 'unconfirmed') throw this.unconfirmedBackendError();
+    if (expected.port !== this.port()) throw stale();
+
+    if (expected.kind === 'attached') {
+      if (!this.attached || this.attachedPid === null || expected.pid !== this.attachedPid) throw stale();
+      if (expected.port !== config.port) throw stale();
+      if (this.attachedDistro !== expected.distro || this.attachedPort !== expected.port) throw stale();
+      if (expected.startTime === null || expected.startTime === '') throw stale();
+      if (this.attachedStartTime !== expected.startTime) throw stale();
+      const verifyProcess = async (): Promise<void> => {
+        const outcome = await this.probeProcessOutcome(expected.distro, expected.pid as number);
+        if (outcome.status === 'unknown') throw stale();
+        const verdict = verifyOwnershipOutcome(outcome, {
+          port: expected.port,
+          startTime: expected.startTime,
+        });
+        if (verdict !== 'owned') throw stale();
+      };
+      await verifyProcess();
+      let managed: ManagedBackend;
+      try {
+        managed = await this.deps.wsl.probeManagedBackend({
+          distro: expected.distro,
+          pid: expected.pid as number,
+        });
+      } catch {
+        throw stale();
+      }
+      const liveUnit =
+        managed.scope !== 'none' && managed.unit !== null
+          ? { scope: managed.scope, name: managed.unit }
+          : null;
+      if (!sameUnit(liveUnit, expected.unit)) throw stale();
+      // Re-check the process after the unit probe so a replacement during the
+      // two reads cannot slip through as the same backend.
+      await verifyProcess();
+      return;
+    }
+
+    if (expected.kind === 'owned') {
+      if (this.attached || !this.owned || this.serverPid === null) throw stale();
+      if (expected.pid !== this.serverPid || expected.unit !== null) throw stale();
+      if (
+        expected.startTime === null ||
+        expected.startTime === '' ||
+        this.serverStartTime !== expected.startTime
+      ) {
+        throw stale();
+      }
+      const outcome = await this.probeProcessOutcome(expected.distro, expected.pid);
+      if (outcome.status === 'unknown') throw stale();
+      const verdict = verifyOwnershipOutcome(outcome, {
+        port: expected.port,
+        startTime: expected.startTime,
+      });
+      if (verdict !== 'owned') throw stale();
+      return;
+    }
+
+    // No backend was confirmed: any owned or attached process now, or an
+    // occupied port, means the snapshot no longer describes what the console
+    // would run against.
+    if (this.attached || this.owned || this.serverPid !== null || this.server !== null) throw stale();
+    if (expected.pid !== null || expected.startTime !== null || expected.unit !== null) throw stale();
+    if (expected.port !== config.port) throw stale();
+    // Use the same persisted-proof validation as cold startup. An unresolved
+    // record for this target blocks even when the configured port is free and
+    // keeps the original proof; a live recorded backend also invalidates the
+    // no-backend snapshot. Only a definite gone/foreign verdict clears it.
+    const persisted = await this.inspectPersistedBackend();
+    if (persisted.status === 'unconfirmed') throw this.unconfirmedBackendError(persisted.reason);
+    if (persisted.status === 'owned') throw stale();
+    if (this.attached || this.owned || this.serverPid !== null || this.server !== null) throw stale();
+    if ((await this.deps.probePort(expected.port)) !== 'free') throw stale();
+  }
+
+  /**
    * Pause the supervisor because a console update owns the backend.
    *
    * The app stops its own backend here, through the existing ownership-proven
@@ -569,12 +889,34 @@ export class Supervisor {
    * start. An attached backend is left alone: the console's own unit commands
    * own it.
    */
-  suspendForUpdate(): Promise<void> {
+  suspendForUpdate(expected?: UpdateBackendIdentity): Promise<void> {
     return this.serial(async () => {
       if (this.pausedForUpdate || this.quitting) return;
+      if (expected !== undefined) {
+        await this.revalidateExpectedIdentity(expected);
+      } else if (!this.attached && !this.owned && this.serverPid === null && this.server === null) {
+        // The legacy no-argument call is also a serialized boundary: a saved
+        // backend proof that cannot be resolved must block the pause instead of
+        // becoming an implicit "no backend".
+        const persisted = await this.inspectPersistedBackend();
+        if (persisted.status === 'unconfirmed') throw this.unconfirmedBackendError(persisted.reason);
+        if (persisted.status === 'owned') {
+          throw new ShellError(
+            'backend-lost',
+            'A recorded backend is still running, so the update was not started.',
+            'Open the update window again and review the current commands.',
+          );
+        }
+      }
       this.pausedForUpdate = true;
       this.deps.log.info('supervisor paused for the console update');
-      await this.stopOwnedServer();
+      const stopped = await this.stopOwnedServer();
+      if (!isSafeStop(stopped)) {
+        this.pausedForUpdate = false;
+        const error = this.stopFailureError(stopped);
+        this.fail(error);
+        throw error;
+      }
     });
   }
 
@@ -611,10 +953,35 @@ export class Supervisor {
    */
   async discoverAttachedUnit(): Promise<ManagedBackend | null> {
     const pid = this.attachedPid;
-    if (!this.attached || pid === null) return null;
+    if (!this.attached || pid === null) {
+      this.attachedUnit = null;
+      return null;
+    }
+    const distro = this.attachedDistro ?? this.distro();
+    const startTime = this.attachedStartTime;
+    if (startTime === null || startTime === '') {
+      this.attachedUnit = null;
+      return null;
+    }
+    const outcome = await this.probeProcessOutcome(distro, pid);
+    const verdict = verifyOwnershipOutcome(outcome, {
+      port: this.attachedPort ?? this.port(),
+      startTime,
+    });
+    if (verdict !== 'owned') {
+      this.attachedUnit = null;
+      return null;
+    }
     try {
-      return await this.deps.wsl.probeManagedBackend({ distro: this.distro(), pid });
+      const managed = await this.deps.wsl.probeManagedBackend({ distro, pid });
+      if (managed.scope !== 'none' && managed.unit !== null) {
+        this.attachedUnit = { scope: managed.scope, name: managed.unit };
+      } else {
+        this.attachedUnit = null;
+      }
+      return managed;
     } catch (error) {
+      this.attachedUnit = null;
       this.deps.log.warn(`could not identify the unit of the attached backend: ${describe(error)}`);
       return null;
     }
@@ -702,8 +1069,7 @@ export class Supervisor {
       // stop it. Normal recovery is safe here: it re-attaches to that backend
       // when its launcher brings it back, and only starts an app-owned one when
       // it really is gone (see bringUp and the external expectation).
-      this.attached = false;
-      this.attachedPid = null;
+      this.clearAttachedBackend();
       this.deps.log.warn(`attached backend lost (${reason}); recovery re-attaches or starts an app-owned backend`);
     }
     if (this.startInFlight) {
@@ -738,20 +1104,35 @@ export class Supervisor {
     // Keep the recorded PID/start time until the process is proven gone or
     // stopped: a hung-but-alive backend still has to be reclaimed safely.
     //
-    // A probe that throws (a timed-out `wsl.exe`) is "unavailable", not "process
-    // missing": the record, the PID and the start time stay as they are, nothing
-    // is signalled and no second backend is started while ownership is unknown.
-    // Without this the rejection escaped recovery and left the window in
-    // RECOVERING for ever, where no retry ever happens (issue #29).
+    // A probe that times out or returns an unrecognised answer is "unavailable",
+    // not "process missing": the record, the PID and the start time stay as they
+    // are, nothing is signalled and no second backend is started while ownership
+    // is unknown. Without this the rejection escaped recovery and left the window
+    // in RECOVERING for ever, where no retry ever happens (issue #29).
+    let stopped: StopOutcome;
     try {
-      await this.releaseOwnedProcess();
+      stopped = await this.releaseOwnedProcess();
     } catch (error) {
-      this.deps.log.error(`recovery stopped: the stopped backend could not be checked (${describe(error)})`);
+      stopped = { status: 'unknown', reason: describe(error) };
+    }
+    if (stopped.status === 'unknown') {
+      this.deps.log.error(`recovery stopped: the stopped backend could not be checked (${stopped.reason})`);
       this.fail(
         new ShellError(
           'backend-lost',
           'The stopped backend could not be checked, so recovery stopped.',
-          'WSL did not answer while the stopped backend was being checked; use Retry once WSL responds.',
+          `WSL did not answer while the stopped backend was being checked (${stopped.reason}); use Retry once WSL responds.`,
+        ),
+      );
+      return;
+    }
+    if (stopped.status === 'failed') {
+      this.deps.log.error(`recovery stopped: the stopped backend could not be stopped safely (${stopped.reason})`);
+      this.fail(
+        new ShellError(
+          'backend-lost',
+          'The stopped backend could not be stopped safely, so recovery stopped.',
+          `The backend did not confirm its exit (${stopped.reason}); use Retry once WSL responds.`,
         ),
       );
       return;
@@ -793,11 +1174,11 @@ export class Supervisor {
 
   private async bringUp(): Promise<void> {
     const config = this.deps.config();
+    let keepProof = false;
     try {
       this.activePort = config.port;
       this.activeDistro = config.distro;
-      this.attached = false;
-      this.attachedPid = null;
+      this.clearAttachedBackend();
       this.externalExpected = this.expectExternalBackend();
       this.setState('CHECKING', null);
       this.failures = 0;
@@ -816,8 +1197,60 @@ export class Supervisor {
 
       // A previous in-session backend (healthy, hung or already dead) is
       // resolved before anything else can fail, so a hung owned process never
-      // survives a failed recovery attempt.
-      await this.releaseOwnedProcess();
+      // survives a failed recovery attempt. An ambiguous or failed stop keeps
+      // the proof and aborts this attempt before anything is started.
+      const released = await this.releaseOwnedProcess();
+      if (!isSafeStop(released)) {
+        keepProof = true;
+        throw this.stopFailureError(released);
+      }
+
+      // A persisted record from an earlier run is ownership proof even when no
+      // in-memory handle exists yet. Its process must be verified before any
+      // runtime query, attach or launch: an inconclusive probe is "unknown" and
+      // fails closed with the proof preserved, never treated as permission to
+      // start a replacement on a free port.
+      let adoptedRecorded: OwnedServerRecord | null = null;
+      const persisted = await this.inspectPersistedBackend();
+      if (persisted.status === 'unconfirmed') {
+        keepProof = true;
+        const recorded = persisted.record;
+        const reason = persisted.reason ?? 'unknown';
+        if (persisted.changed) {
+          this.deps.log.warn(`the saved backend record changed while it was being checked (${reason}); failing closed`);
+          throw new ShellError(
+            'backend-lost',
+            'The saved backend record changed while it was being checked, so it was not replaced.',
+            'Use Retry once the saved backend state is stable; no replacement backend or signal was issued.',
+          );
+        }
+        if (recorded !== null) {
+          this.deps.log.warn(
+            `could not verify the recorded backend pid=${recorded.pid} on port ${recorded.port} (${reason}); keeping the ownership proof`,
+          );
+          throw new ShellError(
+            'backend-lost',
+            'The recorded backend could not be checked, so it was left running and not replaced.',
+            `WSL did not answer while the recorded backend was being checked (${reason}); no replacement backend was started.`,
+          );
+        }
+        // Defensive fail-closed path for an unconfirmed result without a record.
+        this.deps.log.warn(`could not verify the saved backend record (${reason}); failing closed`);
+        throw new ShellError(
+          'backend-lost',
+          'The saved backend could not be confirmed, so it was not replaced.',
+          `The saved backend record could not be checked (${reason}); no replacement backend started.`,
+        );
+      }
+      if (persisted.status === 'owned' && persisted.record !== null) {
+        // The process is alive and still ours. Serve on its recorded port until
+        // its listener answers instead of starting a second writer.
+        adoptedRecorded = persisted.record;
+        this.activePort = persisted.record.port;
+        this.deps.log.info(
+          `found the app-owned backend pid=${persisted.record.pid} on port ${persisted.record.port}`,
+        );
+      }
 
       const plan = this.isolationPlan(config);
       if (plan.enabled) {
@@ -832,49 +1265,36 @@ export class Supervisor {
       this.runtime = { ...runtime, canonicalRoot: runtime.canonicalRoot ?? null };
       await this.refreshDshVersion(config.distro, runtime.dshPath, runtime.nodePath);
 
-      // A backend this app started on a fallback port in an earlier run is
-      // adopted instead of orphaned: leaving it running would keep a second
-      // writer on the same DSH profile. The record alone is not enough - after a
-      // distribution restart the recorded PID is gone while the launcher may
-      // already serve its own port - so discovery only moves to the fallback
-      // port for a process that is still verifiably this app's backend.
-      const recorded = this.deps.registry.read();
-      if (
-        recorded !== null &&
-        recorded.distro === config.distro &&
-        isFallbackPort(recorded.port, config.port)
-      ) {
-        // `undefined` marks a probe that failed, which is not evidence of a dead
-        // process: the record is kept so a later start can still adopt it.
-        const probe = await this.deps.wsl.probeProcess(config.distro, recorded.pid).catch((error: unknown) => {
-          this.deps.log.warn(
-            `could not verify the backend on fallback port ${recorded.port}: ${describe(error)}`,
-          );
-          return undefined;
-        });
-        if (probe === undefined) {
-          this.deps.log.info(
-            `serving on port ${config.port}; the app-owned backend on fallback port ${recorded.port} stays recorded for a later start`,
-          );
-        } else {
-          const proof = verifyOwnership(probe, { port: recorded.port, startTime: recorded.startTime });
-          if (proof === 'owned') {
-            this.deps.log.info(`adopting the app-owned backend on fallback port ${recorded.port}`);
-            this.activePort = recorded.port;
-          } else {
-            this.deps.registry.clear();
-            this.deps.log.info(
-              `the app-owned backend on fallback port ${recorded.port} is gone; looking for the launcher on port ${config.port}`,
-            );
-          }
-        }
-      }
-
       const portState = await this.deps.probePort(this.port());
+      if (adoptedRecorded !== null && portState !== 'occupied') {
+        keepProof = true;
+        this.deps.log.warn(
+          `recorded backend pid=${adoptedRecorded.pid} is alive but port ${adoptedRecorded.port} is not answering`,
+        );
+        throw new ShellError(
+          'backend-lost',
+          `The recorded backend on port ${adoptedRecorded.port} could not be checked as listening, so it was left running and not replaced.`,
+          'The app never starts a second backend beside a live one; use Retry once its port answers.',
+        );
+      }
       let reassessed = portState;
       let startOwn = false;
       if (portState === 'occupied') {
         const existing = await this.verifyRecordedServer();
+        if (existing.verdict === 'unknown') {
+          // The first probe confirmed an owned persisted backend, then the repeat
+          // probe was inconclusive. The port being (or becoming) free does not
+          // prove that process exited; keep the original record and start nothing.
+          keepProof = true;
+          this.deps.log.warn(
+            `the recorded backend pid=${existing.record?.pid ?? 'unknown'} could not be re-checked; keeping the ownership proof`,
+          );
+          throw new ShellError(
+            'backend-lost',
+            'The recorded backend could not be checked, so it was left running and not replaced.',
+            'WSL did not answer while the recorded backend was being re-checked; no replacement backend was started. Use Retry once WSL responds.',
+          );
+        }
         const situation = classifyPortSituation(portState, existing.verdict);
         if (situation === 'collision') {
           // The record is the only proof of ownership the next start can use;
@@ -919,7 +1339,11 @@ export class Supervisor {
             return;
           }
           this.deps.log.warn('owned backend rejected the stored session cookie; restarting it');
-          await this.stopOwnedServer();
+          const restarted = await this.stopOwnedServer();
+          if (!isSafeStop(restarted)) {
+            keepProof = true;
+            throw this.stopFailureError(restarted);
+          }
           reassessed = await this.deps.probePort(this.port());
           if (reassessed === 'occupied') {
             throw new ShellError(
@@ -990,15 +1414,20 @@ export class Supervisor {
       await this.spawnServer(runtime, plan);
       await this.finishReady();
     } catch (error) {
-      // Never leave a half-started process behind.
-      await this.stopOwnedServer().catch(() => undefined);
-      this.owned = false;
-      this.fail(
-        error instanceof ShellError
-          ? error
-          : new ShellError('unexpected', describe(error), 'See the log for details.'),
-      );
-      throw error;
+      // Never leave a half-started process behind, but never erase a proof the
+      // stop protocol could not safely retire either.
+      let cleanupFailure: StopOutcome | null = null;
+      if (!keepProof) {
+        cleanupFailure = await this.stopOwnedServer();
+      }
+      const failure =
+        cleanupFailure !== null && !isSafeStop(cleanupFailure)
+          ? this.stopFailureError(cleanupFailure)
+          : error instanceof ShellError
+            ? error
+            : new ShellError('unexpected', describe(error), 'See the log for details.');
+      this.fail(failure);
+      throw failure;
     }
   }
 
@@ -1054,9 +1483,16 @@ export class Supervisor {
       });
       this.server = handle;
       this.owned = true;
+      this.launchExit = null;
+      this.launchStopRequested = false;
 
       void handle.exited
-        .then((exit) => this.handleServerExit(exit, generation))
+        .then((exit) => {
+          if (this.server === handle && !this.launchStopRequested && this.launchExit === null) {
+            this.launchExit = exit;
+          }
+          return this.handleServerExit(exit, generation);
+        })
         .catch((error: unknown) => this.deps.log.error(`exit handler failed: ${describe(error)}`));
 
       const pid = await this.raceExit(
@@ -1069,13 +1505,14 @@ export class Supervisor {
       }
       this.serverPid = pid;
 
-      const probe = await this.raceExit(
+      const outcome = await this.raceExit(
         handle,
         this.waitForProbe(config.distro, pid, 5_000),
         'before its process could be verified',
       );
-      const verdict = verifyOwnership(probe, { port: this.port() });
-      if (verdict !== 'owned' || probe === null) {
+      const probe = outcome.status === 'present' ? outcome.probe : null;
+      const verdict = outcome.status === 'present' ? verifyOwnership(outcome.probe, { port: this.port() }) : outcome.status;
+      if (outcome.status !== 'present' || verdict !== 'owned' || probe === null) {
         throw new ShellError(
           'unexpected',
           'The started process could not be verified as the DeepSeek Harness backend.',
@@ -1151,22 +1588,33 @@ export class Supervisor {
     const tail = sanitizeOptional(this.server?.stderrTail() ?? null);
     const observed =
       probe === null
-        ? `No live process with pid=${this.serverPid} was found when the launch was checked.`
+        ? verdict === 'unknown'
+          ? `The process identity of pid=${this.serverPid} could not be checked when the launch was verified.`
+          : `No live process with pid=${this.serverPid} was found when the launch was checked.`
         : `The process identity check returned "${verdict}".`;
     return ['The app only manages processes it can prove it started.', observed, tail]
       .filter((part): part is string => part !== null && part !== '')
       .join(' ');
   }
 
-  private async waitForProbe(distro: string, pid: number, timeoutMs: number): Promise<ProcessProbe | null> {
+  private async probeProcessOutcome(distro: string, pid: number): Promise<ProcessProbeOutcome> {
+    try {
+      return await this.deps.wsl.probeProcess(distro, pid);
+    } catch (error) {
+      return { status: 'unknown', reason: describe(error) };
+    }
+  }
+
+  private async waitForProbe(distro: string, pid: number, timeoutMs: number): Promise<ProcessProbeOutcome> {
     const deadline = this.deps.now() + timeoutMs;
-    let probe: ProcessProbe | null = null;
+    let last: ProcessProbeOutcome = { status: 'unknown', reason: 'no probe was completed' };
     while (this.deps.now() <= deadline) {
-      probe = await this.deps.wsl.probeProcess(distro, pid);
-      if (probe !== null && probe.startTime !== '') return probe;
+      last = await this.probeProcessOutcome(distro, pid);
+      if (last.status === 'present' && last.probe.startTime !== '') return last;
+      if (last.status === 'gone') return last;
       await this.deps.sleep(150);
     }
-    return probe;
+    return last;
   }
 
   private async waitForStartupUrl(handle: ServerHandle): Promise<string> {
@@ -1356,7 +1804,8 @@ export class Supervisor {
         if (this.quitting || this.attached) return;
         this.attempt = 0;
         this.setState('RECOVERING', 'Connecting to the backend started outside this app');
-        await this.stopOwnedServer();
+        const stopped = await this.stopOwnedServer();
+        if (!isSafeStop(stopped)) throw this.stopFailureError(stopped);
         await this.bringUp();
       });
     } catch (error) {
@@ -1390,8 +1839,8 @@ export class Supervisor {
     try {
       const pid = await this.deps.wsl.findPortOwner(this.distro(), port, nodePath);
       if (pid === null) return false;
-      const probe = await this.deps.wsl.probeProcess(this.distro(), pid);
-      return verifyOwnership(probe, { port }) === 'owned';
+      const outcome = await this.probeProcessOutcome(this.distro(), pid);
+      return verifyOwnershipOutcome(outcome, { port }) === 'owned';
     } catch (error) {
       this.deps.log.debug(`launcher probe failed: ${describe(error)}`);
       return false;
@@ -1564,8 +2013,12 @@ export class Supervisor {
     try {
       const pid = await this.deps.wsl.findPortOwner(this.distro(), this.port(), nodePath);
       if (pid === null) return 'not-ours';
-      const probe = await this.deps.wsl.probeProcess(this.distro(), pid);
-      if (verifyOwnership(probe, { port: this.port() }) !== 'owned') {
+      const outcome = await this.probeProcessOutcome(this.distro(), pid);
+      const probe = outcome.status === 'present' ? outcome.probe : null;
+      if (
+        probe === null ||
+        verifyOwnershipOutcome(outcome, { port: this.port() }) !== 'owned'
+      ) {
         this.deps.log.debug(`no attach: listener pid ${pid} is not an app-compatible dsh launch`);
         return 'not-ours';
       }
@@ -1591,6 +2044,10 @@ export class Supervisor {
       }
       this.attached = true;
       this.attachedPid = pid;
+      this.attachedStartTime = probe.startTime;
+      this.attachedDistro = this.distro();
+      this.attachedPort = this.port();
+      this.attachedUnit = null;
       this.owned = false;
       this.serverPid = null;
       this.serverStartTime = null;
@@ -1606,7 +2063,7 @@ export class Supervisor {
     }
   }
 
-  private async verifyRecordedServer(): Promise<{ verdict: 'owned' | 'foreign' | 'gone'; record: OwnedServerRecord | null }> {
+  private async verifyRecordedServer(): Promise<{ verdict: OwnershipClassification; record: OwnedServerRecord | null }> {
     const record = this.deps.registry.read();
     if (record === null) return { verdict: 'gone', record: null };
     if (record.distro !== this.distro() || record.port !== this.port()) {
@@ -1616,12 +2073,12 @@ export class Supervisor {
       if (!isFallbackPort(record.port, this.port())) this.deps.registry.clear();
       return { verdict: 'gone', record: null };
     }
-    const probe = await this.deps.wsl.probeProcess(this.distro(), record.pid);
-    const verdict = verifyOwnership(probe, { port: this.port(), startTime: record.startTime });
-    // Only a definite mismatch proves the record wrong. A `gone` verdict also
+    const outcome = await this.probeProcessOutcome(this.distro(), record.pid);
+    const verdict = verifyOwnershipOutcome(outcome, { port: this.port(), startTime: record.startTime });
+    // Only a definite absence or mismatch proves the record wrong. `unknown`
     // covers a failed or timed-out probe, which must not destroy the record for
     // a backend that is in fact alive (a later start can still adopt it).
-    if (verdict === 'foreign') this.deps.registry.clear();
+    if (verdict === 'foreign' || verdict === 'gone') this.deps.registry.clear();
     return { verdict, record };
   }
 
@@ -1629,30 +2086,171 @@ export class Supervisor {
    * Resolve a backend this app started before a new start/recovery.
    *
    * Ownership is verified first: a live app-owned process is stopped with
-   * TERM/KILL, a vanished one is simply forgotten, and a PID that no longer
-   * matches the recorded start time is left untouched.
+   * TERM/KILL after identity revalidation, a vanished or mismatched one is
+   * forgotten, and an uncheckable one keeps its proof untouched.
    */
-  private async releaseOwnedProcess(): Promise<void> {
-    if (!this.owned && this.serverPid === null && this.server === null) return;
-    await this.stopOwnedServer();
+  private async releaseOwnedProcess(): Promise<StopOutcome> {
+    if (!this.owned && this.serverPid === null && this.server === null) return { status: 'gone' };
+    return await this.stopOwnedServer();
+  }
+
+  /** Human-readable terminal error for an unsafe stop outcome. */
+  private stopFailureError(outcome: StopOutcome): ShellError {
+    if (outcome.status === 'unknown') {
+      return new ShellError(
+        'backend-lost',
+        'The running backend could not be checked, so it was left running.',
+        `WSL did not answer while the backend was being checked (${outcome.reason}); no command was run and no replacement backend was started.`,
+      );
+    }
+    const reason = outcome.status === 'failed' ? outcome.reason : 'the stop did not finish safely';
+    return new ShellError(
+      'backend-lost',
+      'The running backend could not be stopped safely, so it was left running.',
+      `The backend did not confirm its exit (${reason}); nothing was replaced.`,
+    );
+  }
+
+  private async deliverSignal(
+    pid: number,
+    signal: 'TERM' | 'KILL',
+    identity: { startTime: string; port: number },
+  ): Promise<SignalOutcome> {
+    try {
+      return await this.deps.wsl.signal(this.distro(), pid, signal, identity);
+    } catch (error) {
+      return { status: 'error', message: describe(error) };
+    }
   }
 
   /**
-   * Graceful, ownership-checked termination of the backend this app started.
-   *
-   * Identity is verified three times: before TERM, before the escalated KILL
-   * (so a recycled PID is never targeted) and, for the KILL, once more as
-   * close to the signal as possible.
+   * Clear the bookkeeping only after the process is proven stopped, gone or
+   * foreign. The registry record is dropped only when it still names this PID.
    */
-  private async stopOwnedServer(): Promise<void> {
+  private async clearStoppedBackend(
+    pid: number | null,
+    status: 'stopped' | 'gone' | 'foreign',
+  ): Promise<StopOutcome> {
+    if (this.server !== null) {
+      const handle = this.server;
+      this.server = null;
+      this.launchExit = null;
+      this.launchStopRequested = false;
+      await handle.stop().catch(() => undefined);
+    }
+    if (pid !== null) {
+      const current = this.deps.registry.read();
+      if (current === null || current.pid === pid) this.deps.registry.clear();
+    }
+    this.serverPid = null;
+    this.serverStartTime = null;
+    this.owned = false;
+    return { status };
+  }
+
+  /** Poll until the process is no longer a verified owned backend or time runs out. */
+  private async waitForStopState(
+    pid: number,
+    expectation: { port: number; startTime: string | null },
+    deadline: number,
+  ): Promise<{ verdict: OwnershipClassification; reason: string | null }> {
+    let outcome = await this.probeProcessOutcome(this.distro(), pid);
+    for (;;) {
+      const verdict = verifyOwnershipOutcome(outcome, expectation);
+      if (verdict !== 'owned') {
+        return { verdict, reason: outcome.status === 'unknown' ? outcome.reason : null };
+      }
+      if (this.deps.now() >= deadline) return { verdict, reason: null };
+      await this.deps.sleep(200);
+      outcome = await this.probeProcessOutcome(this.distro(), pid);
+    }
+  }
+
+  /**
+   * Fail-closed, ownership-checked termination of the backend this app started.
+   *
+   * The identity (PID start time + command line + profile/host/port) is checked
+   * before TERM and re-checked inside the signal script immediately before the
+   * kill; the KILL path verifies again via a fresh probe and the signal script.
+   * A probe timeout or an unparsable answer is `unknown`: the proof is kept and
+   * no signal or replacement happens. A signal error or a process that survives
+   * SIGKILL is `failed`: the proof is kept, no replacement starts, and the
+   * caller reports a terminal error. Only confirmed exit, explicit absence or a
+   * definite mismatch clears the fields and the registry record.
+   */
+  private async stopOwnedServer(): Promise<StopOutcome> {
     if (this.attached) {
       // The attached process belongs to the owner's own launcher. Stopping it
       // would take down something the app never started.
       this.deps.log.debug('stop skipped: the app is attached to an external backend');
-      return;
+      return { status: 'gone' };
     }
-    const pid = this.serverPid;
-    const startTime = this.serverStartTime;
+    let pid = this.serverPid;
+    let startTime = this.serverStartTime;
+    if (pid === null) {
+      if (this.server !== null) {
+        // Spawned but no PID was assigned yet: stopping the launcher is only a
+        // best-effort request, never proof that the Linux process exited. The
+        // Windows launcher close event is also not a Linux probe. Only explicit
+        // startup-failure evidence from the launcher itself may clear the handle
+        // without a PID; a pre-stop launcher disconnect, a close caused by stop()
+        // or an unknown launcher state keeps the handle and the proof so Retry
+        // never starts a second backend beside a possible survivor.
+        this.deps.log.warn('stopping backend launcher without a verified pid');
+        const handle = this.server;
+        // Let an already-settled launcher exit record itself before this stop can
+        // claim the close as its own.
+        await Promise.resolve();
+        const exitBeforeStop = this.launchExit;
+        if (exitBeforeStop !== null) {
+          // A PID reported by the wrapper right before `exec` may have resolved
+          // while the start was already failing. Adopt it for the normal
+          // fail-closed probe instead of clearing the handle by launcher state
+          // alone; the recorded start time remains null, so a live process is
+          // never signalled.
+          const pending = Symbol('pending');
+          const announced = await Promise.race([handle.pid, Promise.resolve(pending)]);
+          if (typeof announced === 'number') {
+            this.deps.log.warn(
+              `launcher exited after announcing pid=${announced}; checking that pid before cleanup`,
+            );
+            this.serverPid = announced;
+            pid = announced;
+            startTime = null;
+          } else {
+            const requestStop = async (): Promise<void> => {
+              this.launchStopRequested = true;
+              await handle.stop().catch(() => undefined);
+            };
+            if (exitBeforeStop.startupFailed !== true) {
+              await requestStop();
+              this.deps.log.warn(
+                'launcher exited before a backend pid was observed without startup-failure evidence; keeping the handle and proof',
+              );
+              return {
+                status: 'unknown',
+                reason:
+                  'the backend process id was not observed and the launcher exit is not proof of a failed start',
+              };
+            }
+            await requestStop();
+            this.server = null;
+            this.launchExit = null;
+            this.launchStopRequested = false;
+            this.owned = false;
+            this.serverStartTime = null;
+            return { status: 'stopped' };
+          }
+        } else {
+          this.launchStopRequested = true;
+          await handle.stop().catch(() => undefined);
+          return { status: 'unknown', reason: 'the backend process id was not observed' };
+        }
+      } else {
+        return { status: 'gone' };
+      }
+    }
+
     // The ownership proof names the port the process was launched with, which is
     // not necessarily the configured one: while the launcher's port is reserved
     // the app serves on a fallback port, and a later start has already moved
@@ -1665,58 +2263,114 @@ export class Supervisor {
         : this.port();
     const expectation = { port: launchedPort, startTime };
 
-    if (pid !== null) {
-      const probe = await this.deps.wsl.probeProcess(this.distro(), pid);
-      const verdict = verifyOwnership(probe, expectation);
-      if (verdict === 'owned') {
-        this.deps.log.info(`stopping owned backend pid=${pid}`);
-        await this.deps.wsl.signal(this.distro(), pid, 'TERM').catch(() => undefined);
+    const first = await this.probeProcessOutcome(this.distro(), pid);
+    const firstVerdict = verifyOwnershipOutcome(first, expectation);
+    if (firstVerdict === 'unknown') {
+      const reason = first.status === 'unknown' ? first.reason : 'unknown';
+      this.deps.log.warn(`could not check backend pid=${pid} (${reason}); keeping the ownership proof`);
+      return { status: 'unknown', reason };
+    }
+    if (firstVerdict === 'gone') {
+      this.deps.log.info(`backend pid=${pid} is already gone`);
+      return await this.clearStoppedBackend(pid, 'gone');
+    }
+    if (firstVerdict === 'foreign') {
+      this.deps.log.warn(`pid=${pid} no longer matches the owned backend; leaving it alone`);
+      return await this.clearStoppedBackend(pid, 'foreign');
+    }
+    if (startTime === null || startTime === '') {
+      // The probe may now report a start time, but the proof recorded at launch
+      // did not. Accepting the later value would let a recycled or half-started
+      // PID become the stop target; keep the proof and signal nothing.
+      this.deps.log.warn(`backend pid=${pid} has no recorded start time; refusing to signal it`);
+      return { status: 'unknown', reason: 'the backend start time was not recorded' };
+    }
+    const identity = { startTime, port: launchedPort };
 
-        const graceMs = this.deps.stopGraceMs ?? 5_000;
-        const deadline = this.deps.now() + graceMs;
-        let check = await this.deps.wsl.probeProcess(this.distro(), pid);
-        while (check !== null && this.deps.now() < deadline) {
-          await this.deps.sleep(200);
-          check = await this.deps.wsl.probeProcess(this.distro(), pid);
-        }
-
-        // Revalidate the full identity (PID + start time + command line) right
-        // before escalating: the PID may have been recycled while we waited.
-        const finalProbe = check === null ? null : await this.deps.wsl.probeProcess(this.distro(), pid);
-        const finalVerdict = verifyOwnership(finalProbe, expectation);
-        if (finalVerdict === 'owned') {
-          const confirmed = await this.deps.wsl.probeProcess(this.distro(), pid);
-          if (verifyOwnership(confirmed, expectation) === 'owned') {
-            this.deps.log.warn(`backend pid=${pid} ignored SIGTERM; sending SIGKILL`);
-            await this.deps.wsl.signal(this.distro(), pid, 'KILL').catch(() => undefined);
-          } else {
-            this.deps.log.warn(`pid=${pid} no longer matches the owned backend; SIGKILL withheld`);
-          }
-        } else if (finalVerdict === 'foreign') {
-          this.deps.log.warn(`pid=${pid} no longer matches the owned backend; leaving it alone`);
-        }
-      } else if (verdict === 'foreign') {
-        this.deps.log.warn(`pid=${pid} no longer matches the owned backend; leaving it alone`);
+    this.deps.log.info(`stopping owned backend pid=${pid}`);
+    const term = await this.deliverSignal(pid, 'TERM', identity);
+    if (term.status === 'error' || term.status === 'mismatch') {
+      const after = await this.probeProcessOutcome(this.distro(), pid);
+      const verdict = verifyOwnershipOutcome(after, expectation);
+      if (verdict === 'unknown') {
+        return { status: 'unknown', reason: after.status === 'unknown' ? after.reason : 'unknown' };
       }
-    } else if (this.server !== null) {
-      // Spawned but no PID was observed yet: only the launcher handle exists.
-      this.deps.log.warn('stopping backend launcher without a known pid');
+      if (verdict === 'owned') {
+        if (term.status === 'error') {
+          this.deps.log.warn(`SIGTERM to pid=${pid} failed: ${term.message}; keeping the ownership proof`);
+          return { status: 'failed', reason: term.message };
+        }
+        this.deps.log.warn(`pid=${pid} changed identity before SIGTERM was delivered; keeping the ownership proof`);
+        return { status: 'unknown', reason: 'the process identity changed before the signal was delivered' };
+      }
+      if (verdict === 'foreign') return await this.clearStoppedBackend(pid, 'foreign');
+      return await this.clearStoppedBackend(pid, 'gone');
+    }
+    if (term.status === 'gone') {
+      this.deps.log.info(`backend pid=${pid} exited before SIGTERM was delivered`);
+      return await this.clearStoppedBackend(pid, 'gone');
     }
 
-    if (this.server !== null) {
-      await this.server.stop().catch(() => undefined);
+    const graceMs = this.deps.stopGraceMs ?? 5_000;
+    const waited = await this.waitForStopState(pid, expectation, this.deps.now() + graceMs);
+    if (waited.verdict === 'gone') return await this.clearStoppedBackend(pid, 'gone');
+    if (waited.verdict === 'foreign') {
+      this.deps.log.warn(`pid=${pid} no longer matches the owned backend; leaving it alone`);
+      return await this.clearStoppedBackend(pid, 'foreign');
     }
-    if (pid !== null) {
-      // Drop the record only when it describes the process handled here. A
-      // failed replacement attempt must never erase the ownership proof for a
-      // different, still running backend.
-      const current = this.deps.registry.read();
-      if (current === null || current.pid === pid) this.deps.registry.clear();
+    if (waited.verdict === 'unknown' || waited.verdict !== 'owned') {
+      const reason = waited.reason ?? 'unknown';
+      this.deps.log.warn(`could not check backend pid=${pid} while waiting for exit (${reason}); keeping the ownership proof`);
+      return { status: 'unknown', reason };
     }
-    this.server = null;
-    this.serverPid = null;
-    this.serverStartTime = null;
-    this.owned = false;
+
+    // Revalidate right before escalating: the PID may have been recycled while
+    // we waited. The signal script checks the identity once more before kill.
+    const beforeKill = await this.probeProcessOutcome(this.distro(), pid);
+    const beforeVerdict = verifyOwnershipOutcome(beforeKill, expectation);
+    if (beforeVerdict === 'unknown') {
+      return { status: 'unknown', reason: beforeKill.status === 'unknown' ? beforeKill.reason : 'unknown' };
+    }
+    if (beforeVerdict === 'gone') return await this.clearStoppedBackend(pid, 'gone');
+    if (beforeVerdict === 'foreign') {
+      this.deps.log.warn(`pid=${pid} no longer matches the owned backend; leaving it alone`);
+      return await this.clearStoppedBackend(pid, 'foreign');
+    }
+
+    this.deps.log.warn(`backend pid=${pid} ignored SIGTERM; sending SIGKILL`);
+    const kill = await this.deliverSignal(pid, 'KILL', identity);
+    if (kill.status === 'error' || kill.status === 'mismatch') {
+      const after = await this.probeProcessOutcome(this.distro(), pid);
+      const verdict = verifyOwnershipOutcome(after, expectation);
+      if (verdict === 'unknown') {
+        return { status: 'unknown', reason: after.status === 'unknown' ? after.reason : 'unknown' };
+      }
+      if (verdict === 'owned') {
+        if (kill.status === 'error') {
+          this.deps.log.warn(`SIGKILL to pid=${pid} failed: ${kill.message}; keeping the ownership proof`);
+          return { status: 'failed', reason: kill.message };
+        }
+        return { status: 'unknown', reason: 'the process identity changed before SIGKILL was delivered' };
+      }
+      if (verdict === 'foreign') return await this.clearStoppedBackend(pid, 'foreign');
+      return await this.clearStoppedBackend(pid, 'gone');
+    }
+    if (kill.status === 'gone') {
+      this.deps.log.info(`backend pid=${pid} exited before SIGKILL was delivered`);
+      return await this.clearStoppedBackend(pid, 'gone');
+    }
+
+    const waitedKill = await this.waitForStopState(pid, expectation, this.deps.now() + graceMs);
+    if (waitedKill.verdict === 'gone') return await this.clearStoppedBackend(pid, 'gone');
+    if (waitedKill.verdict === 'foreign') {
+      this.deps.log.warn(`pid=${pid} no longer matches the owned backend; leaving it alone`);
+      return await this.clearStoppedBackend(pid, 'foreign');
+    }
+    if (waitedKill.verdict === 'unknown') {
+      return { status: 'unknown', reason: waitedKill.reason ?? 'unknown' };
+    }
+    this.deps.log.warn(`backend pid=${pid} is still alive after SIGKILL; keeping the ownership proof`);
+    return { status: 'failed', reason: `backend pid=${pid} is still alive after SIGKILL` };
   }
 
   /**
@@ -1748,7 +2402,13 @@ export class Supervisor {
     this.status = this.buildStatus('QUITTING', null);
     this.deps.publish(this.status);
     await this.serial(async () => {
-      await this.stopOwnedServer();
+      const stopped = await this.stopOwnedServer();
+      if (!isSafeStop(stopped)) {
+        const reason = stopped.status === 'unknown' || stopped.status === 'failed' ? stopped.reason : 'unknown';
+        this.deps.log.error(
+          `shutdown: the backend could not be stopped safely (${reason}); the ownership proof is preserved`,
+        );
+      }
     });
   }
 

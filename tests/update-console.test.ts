@@ -35,7 +35,7 @@ function installation(overrides: Partial<DshInstallation> = {}): DshInstallation
     prefix: '/home/triag/.npm-global',
     packageDir: '/home/triag/.npm-global/lib/node_modules/@deepseek-ai/dsh',
     writable: true,
-    npmPath: '/usr/bin/npm',
+    managerPath: '/usr/bin/npm',
     source: 'login-shell',
     foreignProcesses: 0,
     foreignPids: [],

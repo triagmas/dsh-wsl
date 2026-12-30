@@ -10,6 +10,7 @@
  * Pure module: no fs, no Electron, no process spawning.
  */
 import type { DshInstallation } from './dsh-locate.js';
+import { isQuotablePath } from './safe-path.js';
 import { compareSemver } from './versions.js';
 
 /** The npm package the manual command installs. */
@@ -41,12 +42,8 @@ export function isValidUnitName(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 255 && value.endsWith('.service') && UNIT_PATTERN.test(value);
 }
 
-/** A path may be quoted into a command only with this charset. */
-const SAFE_PATH = /^\/[A-Za-z0-9_./@+-]+$/;
-
-function isSafePath(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= 300 && SAFE_PATH.test(value);
-}
+/** A pnpm global prefix ends with `<global-dir>/<store-major>/node_modules`. */
+const PNPM_PREFIX = /^(\/.+)\/\d+\/node_modules$/;
 
 /** Which systemd unit serves the backend the app is attached to. */
 export interface ManualUpdateUnit {
@@ -55,7 +52,7 @@ export interface ManualUpdateUnit {
 }
 
 /** How the backend serving the window is managed, from the supervisor's view. */
-export type ManualUpdateBackend = 'owned' | 'attached' | 'none';
+export type ManualUpdateBackend = 'owned' | 'attached' | 'unconfirmed' | 'none';
 
 export interface ManualUpdateInput {
   /** Read-only provenance of the executable in use, `null` when unknown. */
@@ -87,33 +84,118 @@ export interface ManualUpdatePlan {
   /**
    * True when the whole command list can run as one script in a visible WSL
    * console: the app stops its own backend itself, or the attached backend has
-   * exactly one system unit to stop and start.
+   * exactly one system unit to stop and start. False when the prefix is not
+   * writable: the target was proven only in the unprivileged context, while the
+   * generated install line would run under `sudo`.
    */
   runInConsole: boolean;
 }
 
+export interface InstallCommandResolution {
+  /** The exact command, or `null` when provenance is not trustworthy. */
+  command: string | null;
+  /** Why no command was produced, `null` when one was. */
+  reason: string | null;
+}
+
 /**
- * The one install command for the manager that owns the installation.
+ * Build the one install command for the manager that owns the installation.
  *
  * A bare `npm install -g` installs into whatever prefix the owner's terminal
  * resolves, which is not necessarily the installation this window inspected (a
- * user prefix, a version manager, a project-local npmrc). The inspected binary
- * and prefix are therefore named explicitly whenever both are known and safe to
- * quote; otherwise the plain form is used.
+ * user prefix, a version manager, a project-local npmrc). The inspected binary,
+ * prefix and package directory are therefore named explicitly and all must form
+ * one coherent installation: the package lives under the prefix, the resolved
+ * executable lives under the package, and the manager binary itself is an
+ * absolute, quotable path. Any gap refuses the command instead of guessing a
+ * default prefix or manager.
  */
-export function buildInstallCommand(installation: DshInstallation, version: string): string | null {
-  if (!isExactVersion(version)) return null;
+export function resolveInstallCommand(installation: DshInstallation, version: string): InstallCommandResolution {
+  if (!isExactVersion(version)) return { command: null, reason: 'the target version is not an exact version' };
+  if (installation.manager !== 'npm' && installation.manager !== 'pnpm') {
+    return {
+      command: null,
+      reason: `This installation is not managed by npm or pnpm (manager: ${installation.manager}), so the app cannot name the command that would replace it.`,
+    };
+  }
+  if (!isQuotablePath(installation.managerPath)) {
+    return { command: null, reason: 'The package manager executable path is missing or not safe to quote, so no command is shown.' };
+  }
+  const managerName = installation.managerPath.slice(installation.managerPath.lastIndexOf('/') + 1);
+  if (managerName !== installation.manager) {
+    return {
+      command: null,
+      reason: 'The reported package manager executable is not the manager it claims to be, so no command is shown.',
+    };
+  }
+  if (!isQuotablePath(installation.prefix)) {
+    return { command: null, reason: 'The global prefix is missing or not safe to quote, so no command is shown.' };
+  }
+  if (!isQuotablePath(installation.packageDir)) {
+    return { command: null, reason: 'The package directory is missing or not safe to quote, so no command is shown.' };
+  }
+  if (!isQuotablePath(installation.realPath) || !isQuotablePath(installation.path)) {
+    return { command: null, reason: 'The installed executable path is missing or not safe to quote, so no command is shown.' };
+  }
+
+  const managerPath = installation.managerPath;
+  const prefix = installation.prefix;
+  const packageDir = installation.packageDir;
+  // The package must be the exact directory the generated install command
+  // targets under that prefix. POSIX npm with `--prefix P` always installs into
+  // `P/lib/node_modules`, so a package under `P/node_modules` is a different
+  // location and is refused as ambiguous instead of being "close enough".
+  const expectedPackage =
+    installation.manager === 'npm'
+      ? `${prefix}/lib/node_modules/${DSH_PACKAGE}`
+      : `${prefix}/${DSH_PACKAGE}`;
+  if (packageDir !== expectedPackage) {
+    return {
+      command: null,
+      reason: 'The package directory does not match the canonical global layout of the prefix reported by the package manager, so no command is shown.',
+    };
+  }
+  if (!installation.realPath.startsWith(`${packageDir}/`)) {
+    return {
+      command: null,
+      reason: 'The resolved executable is not inside the package directory, so no command is shown.',
+    };
+  }
+
   // A prefix owned by root cannot be written by the package manager under the
   // owner's account, so the line itself has to run as root; `env` keeps the PATH
   // the manager needs for its own shims.
   const root = installation.writable ? '' : 'sudo env "PATH=$PATH" ';
   if (installation.manager === 'npm') {
-    const npm = isSafePath(installation.npmPath) ? `"${installation.npmPath}"` : 'npm';
-    const prefix = isSafePath(installation.prefix) ? ` --prefix "${installation.prefix}"` : '';
-    return `${root}${npm} install -g${prefix} ${DSH_PACKAGE}@${version}`;
+    return {
+      command: `${root}"${managerPath}" install -g --prefix "${prefix}" ${DSH_PACKAGE}@${version}`,
+      reason: null,
+    };
   }
-  if (installation.manager === 'pnpm') return `${root}pnpm add -g ${DSH_PACKAGE}@${version}`;
-  return null;
+
+  const match = PNPM_PREFIX.exec(prefix);
+  if (match === null) {
+    return {
+      command: null,
+      reason: 'The pnpm global directory cannot be derived from the reported prefix, so no command is shown.',
+    };
+  }
+  const globalDir = match[1] ?? '';
+  if (!isQuotablePath(globalDir)) {
+    return {
+      command: null,
+      reason: 'The derived pnpm global directory is not safe to quote, so no command is shown.',
+    };
+  }
+  return {
+    command: `${root}"${managerPath}" add -g --global-dir "${globalDir}" ${DSH_PACKAGE}@${version}`,
+    reason: null,
+  };
+}
+
+/** The one install command for the manager that owns the installation. */
+export function buildInstallCommand(installation: DshInstallation, version: string): string | null {
+  return resolveInstallCommand(installation, version).command;
 }
 
 function unknown(installed: string | null, description: string): ManualUpdatePlan {
@@ -130,7 +212,9 @@ function unknown(installed: string | null, description: string): ManualUpdatePla
 function rootNote(installation: DshInstallation): string {
   return installation.writable
     ? ''
-    : ' The global prefix is not writable by your user, so the install needs root.';
+    : ' The global prefix is not writable by your user, so the install needs root.' +
+        ' The app cannot prove the install target under sudo, so Run in console is unavailable;' +
+        ' copy and run these commands in a WSL terminal.';
 }
 
 /**
@@ -189,11 +273,12 @@ export function buildManualUpdatePlan(input: ManualUpdateInput): ManualUpdatePla
     };
   }
 
-  const install = buildInstallCommand(input.installation, target);
+  const resolution = resolveInstallCommand(input.installation, target);
+  const install = resolution.command;
   if (install === null) {
     return unknown(
       installed,
-      `This installation is not managed by npm or pnpm (manager: ${input.installation.manager}), so the app cannot name the command that would replace it.`,
+      resolution.reason ?? 'The installation provenance is not precise enough to name the command that would replace it.',
     );
   }
 
@@ -207,10 +292,28 @@ export function buildManualUpdatePlan(input: ManualUpdateInput): ManualUpdatePla
       state: 'pending',
       commands: [install],
       description:
-        'The app stops its own backend before running this in the console, because quitting leaves that backend running.' +
-        ' If you run the command yourself, stop that backend first.' +
+        (input.installation.writable
+          ? 'The app stops its own backend before running this in the console, because quitting leaves that backend running.' +
+            ' If you run the command yourself, stop that backend first.'
+          : 'Quitting leaves the app-owned backend running. Stop that backend first, then run this command in a WSL terminal.') +
         rootNote(input.installation),
-      runInConsole: true,
+      runInConsole: input.installation.writable,
+    };
+  }
+
+  if (input.backend === 'unconfirmed') {
+    // A saved app-owned record is ownership proof even while its probe is
+    // unresolved. Without a confirmed process or confirmed absence the app
+    // cannot know whether the console would run beside a live backend, so it
+    // never pauses itself and never offers Run.
+    return {
+      installed,
+      state: 'pending',
+      commands: [install],
+      description:
+        'The saved backend could not be confirmed, so the app will not stop it or run the update in a console. Check that backend yourself, stop it if it is still running, then run this command in a WSL terminal.' +
+        rootNote(input.installation),
+      runInConsole: false,
     };
   }
 
@@ -228,6 +331,7 @@ export function buildManualUpdatePlan(input: ManualUpdateInput): ManualUpdatePla
 
   if (input.backend === 'attached' && input.unit !== null) {
     const prefix = input.unit.scope === 'system' ? 'sudo systemctl' : 'systemctl --user';
+    const canRun = input.installation.writable && input.unit.scope === 'system';
     return {
       installed,
       state: 'pending',
@@ -240,10 +344,12 @@ export function buildManualUpdatePlan(input: ManualUpdateInput): ManualUpdatePla
       // away as a lost backend and would start its own from the installation npm
       // is replacing (the beta.6 EADDRINUSE bug).
       description:
-        `Run in the console and the app pauses itself, stops ${input.unit.name}, installs ${target}, and starts it again. ` +
-        'You can also run these lines yourself in a WSL terminal.' +
+        (canRun
+          ? `Run in the console and the app pauses itself, stops ${input.unit.name}, installs ${target}, and starts it again. ` +
+            'You can also run these lines yourself in a WSL terminal.'
+          : `Run these commands yourself in a WSL terminal: stop ${input.unit.name}, install ${target}, then start it again.`) +
         rootNote(input.installation),
-      runInConsole: input.unit.scope === 'system',
+      runInConsole: canRun,
     };
   }
 
@@ -263,7 +369,11 @@ export function buildManualUpdatePlan(input: ManualUpdateInput): ManualUpdatePla
     installed,
     state: 'pending',
     commands: [install],
-    description: 'No backend is running. The console installs the exact version and reports the result.' + rootNote(input.installation),
-    runInConsole: true,
+    description:
+      (input.installation.writable
+        ? 'No backend is running. The console installs the exact version and reports the result.'
+        : 'No backend is running. Run this command yourself in a WSL terminal.') +
+      rootNote(input.installation),
+    runInConsole: input.installation.writable,
   };
 }

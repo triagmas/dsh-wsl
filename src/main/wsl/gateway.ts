@@ -10,7 +10,7 @@ import type {
 import { parseSharedDshReport } from '../core/dsh-locate.js';
 import { ShellError } from '../core/supervisor.js';
 import type { Logger } from '../core/logger.js';
-import type { ProcessProbe } from './output.js';
+import type { ProcessProbeOutcome, SignalOutcome } from './output.js';
 import { parseDshVersion } from '../core/versions.js';
 import { describeError } from '../core/diagnostics.js';
 import {
@@ -36,6 +36,10 @@ import {
   buildResolveRuntimeArgs,
   buildSignalArgs,
   buildStartServerArgs,
+  PROCESS_GONE_EXIT,
+  SIGNAL_GONE_EXIT,
+  SIGNAL_MISMATCH_EXIT,
+  SIGNAL_FOREIGN_EXIT,
 } from './args.js';
 import { buildInspectArgs } from './inspect.js';
 import {
@@ -45,6 +49,15 @@ import {
   parseStartupLineReport,
   type ManagedBackend,
 } from './managed.js';
+
+/**
+ * Exit statuses the launch wrapper can return before `exec`: its own
+ * validation failures (64-67) plus shell execution failures (126/127). Only
+ * these, when observed before any PID marker, count as explicit startup
+ * failure evidence. Any other launcher close (for example a disconnect or a
+ * close caused by `stop()`) is not proof that the Linux backend never started.
+ */
+const WRAPPER_STARTUP_FAILURE_CODES = new Set([64, 65, 66, 67, 126, 127]);
 
 export interface CommandResult {
   code: number | null;
@@ -297,6 +310,11 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         env: { ...process.env, WSL_UTF8: '1' },
       }) as unknown as ChildProcessWithoutNullStreams;
 
+      // Node also emits `error` for an already-spawned child (for example a
+      // failed kill). Only a child that never got a PID is a confirmed spawn
+      // failure; a post-spawn error must leave the launcher lifecycle to the
+      // real close event and never mark cleanup as proven.
+      const spawned = typeof child.pid === 'number';
       const collected: string[] = [];
       const listeners = new Set<(line: string) => void>();
       const stdoutBuffer = new LineBuffer();
@@ -332,23 +350,44 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         for (const line of stderrBuffer.push(chunk)) emit(`[stderr] ${stripAnsi(line)}`);
       });
 
+      // The child `close` event reports the Windows `wsl.exe` launcher's
+      // lifecycle, including a close caused by `stop()` killing it. It is not a
+      // Linux PID probe: proof about the backend comes only from `probeProcess`.
       const exited = new Promise<ExitInfo>((resolve) => {
-        child.once('error', (error: NodeJS.ErrnoException) => {
-          if (!pidSettled) {
-            pidSettled = true;
-            resolvePid(null);
+        // Keep this listener attached: a child can report more than one
+        // non-fatal error (for example a failed kill) while it is still alive.
+        child.on('error', (error: NodeJS.ErrnoException) => {
+          if (spawned) {
+            options.log.error(`backend child error after spawn: ${error.code ?? error.message}`);
+            // The child may still be running and can still announce a PID or
+            // close later; this error is not proof of a failed launch.
+            return;
           }
+          if (pidSettled) {
+            options.log.error(`backend spawn failed: ${error.code ?? error.message}`);
+            return;
+          }
+          pidSettled = true;
+          resolvePid(null);
           options.log.error(`backend spawn failed: ${error.code ?? error.message}`);
-          resolve({ code: null, signal: null });
+          resolve({ code: null, signal: null, startupFailed: true });
         });
         child.once('close', (code, signal) => {
+          // Flush buffered output first so a PID marker in the final partial
+          // line is still recognised before the missing-marker path runs.
+          for (const line of stdoutBuffer.flush()) emit(stripAnsi(line));
+          for (const line of stderrBuffer.flush()) emit(`[stderr] ${stripAnsi(line)}`);
+          const startupFailed =
+            !pidSettled && code !== null && WRAPPER_STARTUP_FAILURE_CODES.has(code);
           if (!pidSettled) {
             pidSettled = true;
             resolvePid(null);
           }
-          for (const line of stdoutBuffer.flush()) emit(stripAnsi(line));
-          for (const line of stderrBuffer.flush()) emit(`[stderr] ${stripAnsi(line)}`);
-          resolve({ code: code ?? null, signal: signal ?? null });
+          resolve({
+            code: code ?? null,
+            signal: signal ?? null,
+            ...(startupFailed ? { startupFailed: true } : {}),
+          });
         });
       });
 
@@ -361,6 +400,8 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         },
         exited,
         async stop() {
+          // Terminates the Windows launcher; the Linux backend process is not
+          // proven exited by this call or by the launcher's later close event.
           if (child.exitCode !== null || child.signalCode !== null) return;
           child.kill();
           await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3_000))]);
@@ -447,10 +488,24 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
       return parsed;
     },
 
-    async probeProcess(distro: string, pid: number): Promise<ProcessProbe | null> {
-      const result = await run(buildProbeProcessArgs(distro, pid), 10_000);
-      if (result.code !== 0) return null;
-      return parseProcessProbe(result.stdout);
+    async probeProcess(distro: string, pid: number): Promise<ProcessProbeOutcome> {
+      try {
+        const result = await run(buildProbeProcessArgs(distro, pid), 10_000);
+        if (result.code === PROCESS_GONE_EXIT) return { status: 'gone' };
+        if (result.code !== 0) {
+          options.log.warn(`process probe for pid ${pid} failed (code=${result.code ?? 'null'})`);
+          return { status: 'unknown', reason: `process probe exited with code ${result.code ?? 'null'}` };
+        }
+        const probe = parseProcessProbe(result.stdout);
+        if (probe === null) {
+          options.log.warn(`process probe for pid ${pid} produced an unrecognised report`);
+          return { status: 'unknown', reason: 'process probe output was not recognised' };
+        }
+        return { status: 'present', probe };
+      } catch (error) {
+        options.log.warn(`process probe for pid ${pid} failed: ${describeError(error)}`);
+        return { status: 'unknown', reason: describeError(error) };
+      }
     },
 
     async findPortOwner(distro: string, port: number, nodePath: string | null): Promise<number | null> {
@@ -528,10 +583,25 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
       }
     },
 
-    async signal(distro, pid, signal) {
-      const result = await run(buildSignalArgs(distro, pid, signal), 10_000);
-      if (result.code !== 0) {
-        options.log.warn(`signal ${signal} to pid ${pid} was not delivered (code=${result.code ?? 'null'})`);
+    async signal(distro, pid, signal, identity): Promise<SignalOutcome> {
+      try {
+        const result = await run(buildSignalArgs(distro, pid, signal, identity), 10_000);
+        switch (result.code) {
+          case 0:
+            return { status: 'delivered' };
+          case SIGNAL_GONE_EXIT:
+            return { status: 'gone' };
+          case SIGNAL_MISMATCH_EXIT:
+          case SIGNAL_FOREIGN_EXIT:
+            options.log.warn(`signal ${signal} to pid ${pid} was withheld: process identity did not match`);
+            return { status: 'mismatch' };
+          default:
+            options.log.warn(`signal ${signal} to pid ${pid} was not delivered (code=${result.code ?? 'null'})`);
+            return { status: 'error', message: `signal ${signal} to pid ${pid} failed (code=${result.code ?? 'null'})` };
+        }
+      } catch (error) {
+        options.log.warn(`signal ${signal} to pid ${pid} failed: ${describeError(error)}`);
+        return { status: 'error', message: describeError(error) };
       }
     },
   };

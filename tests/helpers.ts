@@ -6,7 +6,7 @@ import type {
   StartServerRequest,
   WslGateway,
 } from '../src/main/core/supervisor.js';
-import type { ProcessProbe } from '../src/main/wsl/output.js';
+import type { ProcessProbe, ProcessProbeOutcome, SignalOutcome } from '../src/main/wsl/output.js';
 import type { ManagedBackend } from '../src/main/wsl/managed.js';
 import type { DshInstallation, SharedDshReport } from '../src/main/core/dsh-locate.js';
 import type { WebClient } from '../src/main/core/supervisor.js';
@@ -28,6 +28,7 @@ export function backendProbe(overrides: Partial<ProcessProbe> & { port?: number 
   const finalCmdline = overrides.cmdline ?? cmdline;
   return {
     startTime: overrides.startTime ?? BACKEND_START_TIME,
+    ...(overrides.state === undefined ? {} : { state: overrides.state }),
     cmdline: finalCmdline,
     argv: finalCmdline.split(' '),
   };
@@ -44,12 +45,20 @@ export class FakeServer implements ServerHandle {
   constructor(
     private readonly options: {
       pid?: number | null;
+      /** A pending/controlled PID promise, for races where no PID was observed yet. */
+      pidPromise?: Promise<number | null>;
       announceUrl?: boolean;
       urlPort?: number;
       stderr?: string;
+      onExit?: () => void;
+      /**
+       * Simulate the Windows launcher closing as a direct consequence of
+       * `stop()` (its `exited` promise resolves during the stop call).
+       */
+      exitOnStop?: ExitInfo;
     } = {},
   ) {
-    this.pid = Promise.resolve(options.pid === undefined ? BACKEND_PID : options.pid);
+    this.pid = options.pidPromise ?? Promise.resolve(options.pid === undefined ? BACKEND_PID : options.pid);
     this.exited = new Promise<ExitInfo>((resolve) => this.exitResolvers.push(resolve));
   }
 
@@ -64,6 +73,7 @@ export class FakeServer implements ServerHandle {
   }
 
   exit(info: ExitInfo = { code: 1, signal: null }): void {
+    this.options.onExit?.();
     for (const resolve of this.exitResolvers) resolve(info);
   }
 
@@ -78,6 +88,13 @@ export class FakeServer implements ServerHandle {
 
   async stop(): Promise<void> {
     this.stopCalls += 1;
+    this.options.onExit?.();
+    if (this.options.exitOnStop !== undefined) {
+      this.exit(this.options.exitOnStop);
+      // Let the supervisor's exit handler observe the close before stop resolves,
+      // like the real gateway's `await exited` does.
+      await Promise.resolve();
+    }
   }
 
   stderrTail(): string {
@@ -87,7 +104,7 @@ export class FakeServer implements ServerHandle {
 
 export interface FakeWslOptions {
   distros?: string[];
-  probe?: (pid: number) => ProcessProbe | null;
+  probe?: (pid: number) => ProcessProbe | null | ProcessProbeOutcome;
   pid?: number | null;
   urlPort?: number;
   announceUrl?: boolean;
@@ -96,7 +113,11 @@ export interface FakeWslOptions {
   failResolve?: 'dsh-missing' | null;
   failPrepare?: boolean;
   /** Simulate a backend that dies before announcing its WebUI URL. */
-  exitBeforeReady?: { code: number | null; stderr?: string };
+  exitBeforeReady?: { code: number | null; stderr?: string; startupFailed?: boolean };
+  /** Let a test hold the PID promise pending while the launcher exits. */
+  pidPromise?: Promise<number | null>;
+  /** Simulate the Windows launcher closing when the supervisor calls `stop()`. */
+  exitOnStop?: ExitInfo;
   /** PID reported as the listener on a port (attach verification). */
   portOwner?: number | null | ((port: number) => number | null);
 }
@@ -107,6 +128,8 @@ export class FakeWsl implements WslGateway {
   readonly servers: FakeServer[] = [];
   distroProbes = 0;
   private readAttempts = 0;
+  /** PIDs whose fake process already exited or was terminated. */
+  private readonly deadPids = new Set<number>();
 
   constructor(public options: FakeWslOptions = {}) {}
 
@@ -132,7 +155,7 @@ export class FakeWsl implements WslGateway {
     prefix: '/home/dev/.npm-global',
     packageDir: '/home/dev/.npm-global/lib/node_modules/@deepseek-ai/dsh',
     writable: true,
-    npmPath: '/usr/bin/npm',
+    managerPath: '/usr/bin/npm',
     source: 'login-shell',
     foreignProcesses: 0,
     foreignPids: [],
@@ -215,17 +238,28 @@ export class FakeWsl implements WslGateway {
     this.starts.push(request);
     this.startHook?.();
     const exitBeforeReady = this.options.exitBeforeReady;
+    const pid = this.options.pid === undefined ? BACKEND_PID : this.options.pid;
+    if (pid !== null) this.deadPids.delete(pid);
     const server = new FakeServer({
-      pid: this.options.pid === undefined ? BACKEND_PID : this.options.pid,
+      pid,
+      pidPromise: this.options.pidPromise,
       urlPort: this.options.urlPort ?? request.port,
       announceUrl: exitBeforeReady === undefined ? this.options.announceUrl : false,
       stderr: exitBeforeReady?.stderr,
+      exitOnStop: this.options.exitOnStop,
+      onExit: () => {
+        if (pid !== null) this.deadPids.add(pid);
+      },
     });
     this.servers.push(server);
     // Announce asynchronously, like the real process would.
     queueMicrotask(() => {
       if (exitBeforeReady !== undefined) {
-        server.exit({ code: exitBeforeReady.code, signal: null });
+        server.exit({
+          code: exitBeforeReady.code,
+          signal: null,
+          ...(exitBeforeReady.startupFailed ? { startupFailed: true } : {}),
+        });
         return;
       }
       server.announce();
@@ -233,13 +267,25 @@ export class FakeWsl implements WslGateway {
     return server;
   }
 
-  async probeProcess(_distro: string, pid: number): Promise<ProcessProbe | null> {
+  async probeProcess(_distro: string, pid: number): Promise<ProcessProbeOutcome> {
     this.readAttempts += 1;
-    if (this.options.probe !== undefined) return this.options.probe(pid);
-    // The command line of a backend this fake started carries the port it was
-    // started with: the app may serve beside a reserved port, and ownership is
-    // verified against the port in use.
-    return pid === BACKEND_PID ? backendProbe({ port: this.lastStartPort() }) : null;
+    try {
+      if (this.options.probe !== undefined) {
+        const result = this.options.probe(pid);
+        if (result === null) return { status: 'gone' };
+        if (typeof result === 'object' && 'status' in result) return result;
+        return { status: 'present', probe: result };
+      }
+      // The command line of a backend this fake started carries the port it was
+      // started with: the app may serve beside a reserved port, and ownership is
+      // verified against the port in use.
+      if (pid !== BACKEND_PID || this.deadPids.has(pid)) return { status: 'gone' };
+      return { status: 'present', probe: backendProbe({ port: this.lastStartPort() }) };
+    } catch (error) {
+      // A throw in a test double stands for a timeout / `wsl.exe` failure:
+      // explicitly unknown, never silently "gone".
+      return { status: 'unknown', reason: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   /** Port of the most recent start request, or the fixed port before one. */
@@ -262,11 +308,30 @@ export class FakeWsl implements WslGateway {
     return KEEPALIVE_PID;
   }
 
-  signalHook: ((pid: number, signal: 'TERM' | 'KILL') => void) | null = null;
+  readonly signalRequests: { pid: number; signal: 'TERM' | 'KILL'; startTime: string; port: number }[] = [];
+  signalHook: ((pid: number, signal: 'TERM' | 'KILL') => void | SignalOutcome) | null = null;
 
-  async signal(_distro: string, pid: number, signal: 'TERM' | 'KILL'): Promise<void> {
+  async signal(
+    _distro: string,
+    pid: number,
+    signal: 'TERM' | 'KILL',
+    identity: { startTime: string; port: number } = { startTime: '', port: 0 },
+  ): Promise<SignalOutcome> {
     this.signals.push({ pid, signal });
-    this.signalHook?.(pid, signal);
+    this.signalRequests.push({ pid, signal, startTime: identity.startTime, port: identity.port });
+    try {
+      const result = this.signalHook?.(pid, signal);
+      if (result !== undefined && typeof result === 'object') {
+        if (result.status === 'delivered' && this.options.probe === undefined) this.deadPids.add(pid);
+        return result;
+      }
+    } catch (error) {
+      return { status: 'error', message: error instanceof Error ? error.message : String(error) };
+    }
+    // Without a custom probe (and no hook overriding the outcome), a delivered
+    // signal terminates the fake process, like a real TERM/KILL would.
+    if (this.options.probe === undefined) this.deadPids.add(pid);
+    return { status: 'delivered' };
   }
 
   get probeCalls(): number {
