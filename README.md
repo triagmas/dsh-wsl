@@ -58,13 +58,13 @@ its own backend on the next free port beside the fixed one.
 > running marker and the main process shows the toast, which opens the window on click. Only the
 > visible conversation is observed, and only while the app runs (issue #62).
 
-> **R3 candidate status — not released.** The R3 stabilization candidate on
-> `feat/r3-stabilization` is under independent review and is **not ready**. Native
-> Windows/WSL2 acceptance on that candidate found blocking regressions: **Quit exits the
-> app but does not leave the app-owned backend running**, the **microphone consent dialog
-> is never reached** for the trusted WebUI, and a
-> **first-start terminal error hides the splash/error overlay** (Tray → Open still shows
-> it). Details, evidence and the blocked verdict are in
+> **R3 candidate status — not stable-ready.** Rework #1 on `feat/r3-stabilization`
+> addresses the earlier blocking findings (owned backend survival across Quit, trusted
+> microphone consent, splash/error overlay visibility) and the attached-keepalive
+> liveness check. Rework #1 is submitted and awaits an independent Dot verdict; it has
+> not been merged, tagged or released. Packaged portable/installer runtime remains
+> **BLOCKED** by the C: profile-resolution contract (packaged launch was not run).
+> Details and evidence are in
 > [docs/evidence/r3-candidate.md](docs/evidence/r3-candidate.md). The published
 > `v0.1.0-beta.19` release below is unchanged.
 

@@ -1,180 +1,222 @@
 # R3 candidate evidence
 
-**Status: BLOCKED — not ready for a stable verdict.** Source-level gates and the two P3
-items pass, but native Windows/WSL2/Electron acceptance found blocking regressions in
-previously accepted behavior. The candidate must return for a repair round before the
-owner/independent release gate.
+**Status: REWORK #1 SUBMITTED — awaiting independent Dot verdict; not stable-ready.**
+
+Rework #1 addresses the previous blocking findings and the non-blocking attached-keepalive
+finding with source changes and a native Windows/WSL2 acceptance matrix on the built
+Electron main bundle. The candidate has not been merged, tagged, released or declared
+stable. Packaged portable/installer runtime remains **BLOCKED / NOT_RUN** (C: profile
+contract, unchanged). The final docs-only HEAD and its GitHub Actions run are recorded in
+PR #69 and issue #68.
 
 - Base (`main`): `9ff58f1cf2a0f03ea6ff2df6e47f8a91cf0647ea`
-- Branch: `feat/r3-stabilization`; source commit: `5c9a61e59b08177003ab80592891f95a0ad91625`
-  (P3-1 test fix and P3-2 docs). This evidence/status commit and the exact final HEAD are
-  recorded in the PR body and issue #68. Only `docs/**` and `ROADMAP.md` were added after
-  the source commit; no source or test file changed after `5c9a61e`.
-- Scope: P3-1, P3-2, full R1/R2 regression, native Windows/WSL2/Electron acceptance,
-  applicable smokes/packaging, dependency advisories, secret scan.
-- Boundaries kept: Windows work only on `F:`; isolated `out/r3-*` checkouts, test
-  profiles, WSL fixtures and runtime caches; no C: writes, no live DSH install/update or
-  stop, no real user profile, no real credentials, no global settings, no paid API/CI,
-  no merge/tag/release.
+- Branch: `feat/r3-stabilization`; source commit: `bd3c3ed56cbfe1e7e3aac7efee7e79fe49404471`
+  (15 files, +1275/-165). Only docs/evidence, README.md and README.ru.md were changed
+  after it; `ROADMAP.md` was not modified.
+- Previous candidate head: `a97a956ad2f448a3a2ba3d075fa9bbffbae1db0b` (independent review
+  blocked it; previous evidence retained below as history).
+- Scope: R3 rework #1 (B1–B4), Actions artifact deletion and upload guard, native
+  Windows/WSL2/Electron acceptance, Linux/Windows verify, packaging, dependency advisories,
+  secret scan.
+- Boundaries kept: Windows work only on F:; isolated `out/r3-*` checkouts, test profiles,
+  WSL fixtures and runtime caches; no C: writes, no live DSH install/update/stop, no live
+  DSH or audio changes, no real user profile, no real credentials, no global settings, no
+  paid API/CI, no merge/tag/release. The pre-existing live keepalive process was not touched.
 
 Environment: WSL2 `Ubuntu 26.04.1 LTS`, kernel `6.18.58.1-microsoft-standard-WSL2`,
 Linux Node `v22.23.5`, npm `10.9.9`. Windows 11 Pro `10.0.26300`, Windows Node
-`v24.22.2`, npm `12.2.3`. Native checkout on `F:\...\out\r3-native`; Electron `45.2.3`.
+`v24.22.2`, npm `12.2.3`. Native checkout on `out/r3-native` (F:); Electron `45.2.3`.
+Native tests use a synthetic loopback `dsh` mock and isolated loopback ports; no real DSH
+installation was used. The synthetic mock cookie `issuedAt` is placed 5 s in the recent
+past in the test fixture because the WSL clock led the Windows clock by about 200 ms
+during one recovery run; this is a fixture clock-skew fix, not a product change.
 
-## Findings
+## Previous review findings and rework outcome
 
-B1, B2 and B4 block the candidate. B3 is a separate, non-blocking attached-backend
-defect. All are observed on the candidate source commit with a real Electron main
-process running the built main bundle on Windows against a synthetic loopback `dsh`
-mock. The automated suite is green, so these are native-integration defects, not test
-failures.
-
-| # | Severity | Finding | Evidence |
+| # | Previous finding | Fix in source commit `bd3c3ed` | Native rework evidence |
 |---|---|---|---|
-| B1 | **HIGH / blocking (P1-3 lifecycle regression)** | **Tray Quit does not leave the app-owned backend running.** After Quit the mock Linux process is dead at 2 s and 7 s, its port is free and `starts` did not change; the app logs `backend left running` and exits 0. The next start finds the recorded PID gone and drops its record. | Final owned run: mock `pid=305166`, `aliveAt2s=false`, `aliveAt7s=false`, port 39301 free, `starts=3` before and after (`final-owned/evidence/driver.json`). Root cause: `wsl.exe` is spawned non-`detached` (`src/main/wsl/gateway.ts:372-376`), and a native experiment confirmed a non-detached `wsl.exe` child dies with its Electron parent, while `detached: true` survives but loses stdout capture and contradicts the visible-console constraints/tests (`tests/gateway-keepalive.test.ts:38-56`). |
-| B2 | **HIGH / blocking (P2-1 native regression)** | **Trusted microphone consent dialog is never reached.** The real Electron request handler is called with the trusted main-frame audio details, then returns `false` immediately; no dialog is shown and the app never logs `microphone permission requested`. Both deny and allow runs fail (`NotAllowedError`). Cross-origin iframe, notifications, geolocation and camera denials pass. | `final-owned/evidence/driver.json` permission trace: request `{isMainFrame:true, mediaTypes:["audio"], requestingUrl:"http://127.0.0.1:39301/", securityOrigin:"http://127.0.0.1:39301/"}`; `stage:"called-back", result:false`; `dialogCount=0`. The active origin is `http://127.0.0.1:39301` (no trailing slash); `src/main/core/navigation.ts:147-148` compares `details.securityOrigin` to `activeOrigin` with strict equality, so every real Electron request fails `trustedPermissionDetails`. Unit tests used a slashless `securityOrigin` and missed the native shape. |
-| B3 | **LOW / non-blocking (attached keepalive liveness check)** | **Keepalive liveness check uses a Linux PID against the Windows host.** While attached, every healthy 10 s tick logs `the session holding the distribution open is gone (pid=602); re-arming it`, then immediately re-finds the same keepalive (`the distribution is kept open while attached (keepalive pid=602)`). No duplicate keepalive is spawned. | Final external run log: warnings at 03:58:30, 03:58:40, 03:58:50, 03:59:00 with the same PID 602; `sleep 2147483647` was alive throughout. `find` returns the Linux sleep PID (`gateway.ts:628-640`); `supervisor.ts:1766-1771` checks it with Windows-local `process.kill(pid, 0)` (`supervisor.ts:35-42`). The re-arm finds the existing sleep, so this is log noise plus an extra WSL probe every 10 s, not a duplicate spawn and not a Quit-survival failure. In this run PID 602 was a pre-existing keepalive owned by the already-running installed DSH WSL app (its Windows `wsl.exe` parent was the installed app, started before the test) and was reused; the run does not establish the Quit fate of a keepalive spawned by the candidate app. |
-| B4 | **MEDIUM / blocking (error UX)** | **A first-run terminal error hides the splash/error overlay.** On first launch with an external backend that rejects the profile session, and on an unrelated foreign port, the splash is shown during startup and then logged `window splash hidden (visible=no)` at terminal `ERROR`; no window is visible. Tray → Open shows the overlay correctly. | Final external run: `window splash hidden (visible=no)` at 03:57:19 on first-run `session-expired`; final foreign run: the same at 04:01:54 after `port-collision`; in both, window state showed the splash `visible:false`. Cause: on `ERROR`, `index.ts:421-424` calls `showSplash({activate: shouldActivateSplash(windows.isMainVisible())})`; when no main window is visible this is `false`, and `windows.ts:773-780` hides an already-existing splash instead of leaving it visible without activation. |
+| B1 | **HIGH / blocking (P1-3):** Tray Quit exited the app but the app-owned backend died with it. | New detached GUI helper (`src/main/wsl/detached-helper.ts`) owns a hidden, non-`detached` `wsl.exe` child, relays output, tolerates broken parent pipes, keeps the child after parent exit, and kills it only on `STOP`. Gateway launches the backend through this helper and sends `STOP` before stopping; relaunch adopts the exact recorded Linux PID/start time. Keepalive is marked and tracked by Linux PID plus Windows helper PID. | Owned phase 1: after Quit the backend is alive at 2 s, 7 s and 20 s with the same PID, start time, port and `starts=3`; helper is alive and hidden; app is gone. Phase 2: relaunch logs `found the app-owned backend` and `reusing app-owned backend` for the exact identity; helper is reused without a duplicate; a second Quit preserves it for 15 s. External attached Quit also preserves the external backend and candidate keepalive. |
+| B2 | **HIGH / blocking (P2-1):** Trusted microphone consent dialog was never reached because real Electron origin details carried a trailing slash. | `isExactActiveOrigin` accepts exactly the active origin or that origin with a trailing slash for requesting/security/embedding origins; all other origin checks are unchanged. Added shape-faithful native-shape tests. | Owned phase 1: deny shows one dialog and returns `NotAllowedError`; trace shows `requestingUrl` and `securityOrigin` with trailing slash and `called-back`; allow shows one dialog and returns `granted`; a second allow shows no dialog and returns `granted`; reload revokes consent and returns to deny with one new dialog. Cross-origin iframe/frame permission denials still pass; camera denial is device-absent (`NotFoundError`) and is not counted as a permission-denial proof. |
+| B3 | **LOW / non-blocking:** attached keepalive liveness checked a Linux PID with Windows `process.kill`, causing false 10 s warnings. | Keepalive state is `{linuxPid, windowsPid}`; Linux liveness of the attached keepalive is checked inside WSL, and the Windows helper fallback is used only when no Linux PID can be resolved. Keepalive wrapper is marked (`DSH_WSL_KEEPALIVE=1`) and prints its PID marker; the finder requires the sleep arguments and marker. | External run: candidate keepalive had distinct Linux PID and hidden Windows helper; 25 s of health ticks produced no false warning and no re-arm; killing only the Linux keepalive was detected and re-armed exactly once with a new Linux PID/helper; the external backend PID and `starts=1` did not change. |
+| B4 | **MEDIUM / blocking:** a terminal error on first launch or in an open window could hide the splash/error overlay. | `shouldActivateSplash` activates when the main window is visible or the user has not been shown a window yet; hidden-in-tray errors create/show no visible splash. `showSplash` no longer hides an existing overlay on a non-activating status update. | First-run missing-`dsh`, first-run session-expired, open-window terminal error and foreign-listener first-run all show a visible and focused splash with the terminal message; hidden-in-tray error shows no visible window and does not steal focus, and Tray Open then shows and focuses the overlay. |
 
-### Smallest safe direction (for the repair round; not implemented here)
+All four findings are closed on the rework source commit; none is marked closed based
+only on unit tests. The final independent verdict is still pending.
 
-- B2: normalize/milestone-compare `securityOrigin`/`embeddingOrigin`/`activeOrigin` as
-  exact loopback origins (accept the trailing-slash form Chromium emits) and add a native
-  (or shape-faithful) regression plus a handler-reached assertion. Keep all other denials.
-- B1: choose a launcher-lifecycle design that actually outlives Electron on Windows while
-  preserving stdout capture and no visible console; re-run the existing tests that currently
-  assert no `detached`/visible console before changing them. This is a product design
-  change, not a P3 documentation fix.
-- B3: check keepalive liveness inside the distribution or track a Windows-side identity,
-  instead of calling Windows `process.kill` with a Linux PID; keep the re-arm idempotent.
-- B4: never hide an existing splash on `ERROR` merely because the main window was never
-  shown; only avoid stealing focus when the app was hidden by the user.
+## Actions artifact deletion and CI upload guard
+
+- Deleted exactly eight Actions artifacts on the two runs of the previous candidate head
+  `a97a956`: artifact IDs `18211120481`, `18210750204`, `18209143320`, `18209123243`,
+  `18209818438`, `18209658432`, `18209524365`, `18209143360` on runs `52676516378` and
+  `52676614661`. Both runs now report `total_count: 0`, and direct GET for each artifact
+  ID returns 404. Run and job logs and local F: artifacts were left untouched.
+- `.github/workflows/ci.yml`: `push` runs only for `main`; `workflow_dispatch` has a
+  boolean input `upload_artifacts` defaulting to `false`; all four
+  `actions/upload-artifact@v4` steps are guarded by
+  `github.event_name == 'workflow_dispatch' && inputs.upload_artifacts == true`.
+  Checks, reports and logs remain enabled. YAML was validated locally: 4 upload steps,
+  4 guarded steps. No automatic push or pull_request run uploads artifacts; no manual
+  dispatch was performed for this rework.
 
 ## Gate results
 
-All final checks use the candidate source/test tree at `5c9a61e`; the final commit adds
-only docs/evidence and does not change code, tests or build inputs. Linux and Windows
-`npm run verify` were re-run on that exact final HEAD; the native Electron runs use the
-built bundle from `5c9a61e`. The Windows platform skips POSIX-only tests.
+The source/test tree at `bd3c3ed` was verified on Linux; the same built tree was used for
+the Windows verify, dist and native Electron runs before the docs/README-only commit.
 
 | Gate | Result | Evidence |
 |---|---|---|
-| Linux `npm run verify` (default locale) | **PASS** exit 0 | 42 test files passed; 614 tests passed, 0 failed, 0 skipped; typecheck/lint/build pass; docs check 15 files, 64 links, 0 problems |
-| Linux `LC_ALL=C npm run verify` | **PASS** exit 0 | same: 42 files, 614 passed, 0 failed, 0 skipped; docs 15/64/0 |
-| Native Windows `npm run verify` (Node 24.22.2 / npm 12.2.3, F:) | **PASS** exit 0 | 42 files: 38 passed, 4 skipped; 614 tests: 547 passed, 67 skipped (POSIX-only cases), 0 failed; typecheck/lint/build/docs pass; docs 15/64/0 |
-| Windows `npm run dist` on F: (`--publish never`, unsigned) | **PASS** exit 0 | `release/win-unpacked`, `DSH-WSL-0.1.0-beta.19-x64-Portable.exe`, `DSH-WSL-0.1.0-beta.19-x64-Setup.exe`; asar 35 entries, no `dist/test/**` or `.map` |
+| Linux `npm run verify` (default locale) | **PASS** exit 0 | 43 test files passed; 630 tests passed, 0 failed, 0 skipped; typecheck/lint/build pass; docs check 15 files, 64 links, 0 problems |
+| Linux `LC_ALL=C npm run verify` | **PASS** exit 0 | same: 43 files, 630 tests passed, 0 failed, 0 skipped; docs 15/64/0 |
+| Native Windows `npm run verify` (Node 24.22.2 / npm 12.2.3, F:) | **PASS** exit 0 | 43 files: 39 passed, 4 skipped; 630 tests: 563 passed, 67 skipped (POSIX-only cases), 0 failed; typecheck/lint/build/docs pass; docs 15/64/0 |
+| Windows `npm run dist` on F: (`--publish never`, unsigned) | **PASS** exit 0 | `release/win-unpacked`, portable and setup EXEs; asar 35 entries, no `dist/test/**`, no `.map`, no `node_modules`; local dist does not write `SHA256SUMS.txt` (CI workflow does) |
 | Linux `npm run smoke:headless` | **PASS** exit 0 | 6 checks (main start, unreachable wsl.exe, no fatal bootstrap, no unhandled rejection, no uncaught exception, shutdown path) |
 | Linux `npm run chrome:smoke` | **PASS** exit 0 | 48 checks (tray, settings, update window, splash sign-in form, turn observer) |
 | Linux `npm run composition:smoke` | **PASS** exit 0 | 31 checks (composed WebUI view, cookie reuse, layout, popover, teardown) |
-| Native Electron/WSL2 owned backend | **PARTIAL / FAIL B1,B2** | 17 checks: 13 PASS (startup/tray/WebUI/cookie/navigation/close-to-tray/tray-open/restart/recovery/read-only update plan/profile isolation); second-instance product behavior PASS (driver status entry is a harness false negative — blank PowerShell `ExitCode`; detail shows the second process exited, primary window visible, `starts=1`); microphone deny/allow FAIL (B2); Quit survival FAIL (B1) |
-| Native Electron/WSL2 external attach | **PARTIAL / FAIL B3,B4** | bounded session-expired error, token sign-in, attach to same PID 306566, secret rotation + re-auth, external PID unchanged and never signalled, and Quit leaving the external PID alive with `starts=1` PASS; first-run overlay hidden (B4); keepalive false liveness warnings every 10 s (B3) |
-| Native Electron/WSL2 foreign listener | **PASS / FAIL B4** | non-DSH `python3 http.server` on fixed port: `port-collision`, no attach/spawn/signal, no `external-backend.json`, listener PID 308281 alive and HTTP 200 after refusal/Quit; first-run overlay hidden (B4) |
-| Packaged runtime | **BLOCKED / NOT_RUN** | `--profile-probe` on the packaged binary still resolved `userData` under `%APPDATA%\wsl-web-shell` on C: even with `APPDATA` overridden to F:, so normal portable/installed launch was not attempted (would write C:). Portable `--profile-probe` only; installer install/uninstall runtime NOT_RUN. The native harness runs the same built main bundle + Electron + WSL2. |
-| Dependencies (`npm audit --json --audit-level=high`, bounded 150 s, no `--fix`) | **FINDINGS, exit 1** | 27 vulnerabilities: 14 critical, 2 high, 11 moderate, 0 low/info; `prod: 1` (root package only; there are no runtime npm `dependencies`), 444 dev/optional/peer. All high/critical entries are in dev/build tooling (`electron-builder`, `eslint`, `vitest`/`vite`, `tar`/`node-gyp`, `cross-spawn`). No claim of zero CVE; no mass dependency upgrade performed. |
-| Secret scan | **PASS** | Synthetic fixture tokens/cookies were absent from app and mock logs; committed diff contains no real tokens, cookies, user paths or raw logs. Secrets were used only in temp fixtures under `/tmp` and redacted from evidence. |
+| Linux `npm run paint:probe:xvfb` | **PASS** exit 0 | 5/5 painted variants |
+| Packaged portable/installer runtime | **BLOCKED / NOT_RUN** | `--profile-probe` on the packaged binary still resolved `appData` under the C: user profile and `userData` under `%APPDATA%\wsl-web-shell` on C: even with `APPDATA` overridden to F:, so packaged launch was not attempted (would write C:). Installer install/uninstall runtime NOT_RUN. Static asar/hash checks only. |
+| Dependencies (`npm audit --json` fresh, no `--fix`) | **FINDINGS, exit 1** | 27 vulnerabilities: 14 critical, 2 high, 11 moderate, 0 low/info; `prod: 1` (root package only; there are no runtime npm `dependencies`), 444 dev/optional/peer. See applicability below. |
+| Secret scan | **PASS** | Synthetic fixture tokens/cookies were absent from app and mock logs; tracked diff, evidence and docs contain no real tokens, cookies, user paths or raw logs. Secrets existed only in disposable `/tmp` fixtures and were redacted from evidence. |
 
-## Native acceptance detail (redacted)
+## Native acceptance matrix (redacted)
 
-Driver and mock are test-only files under gitignored `out/`; no product source was changed.
-App log locations were under the workspace; the test profile used F:; WSL fixture dirs
-were mode `700`, synthetic state `600`; no C: writes.
+Driver and mock files are test-only under gitignored `out/`; no product file is changed by
+the acceptance runs. Test profiles used F:; WSL fixture directories were mode `700` and
+synthetic state `600`; no C: writes. All checks run the built main bundle from the source
+commit plus Electron on Windows against WSL2 and a synthetic loopback mock; they are not
+packaged-binary runs.
 
-- Owned final: fresh isolated profile on F: (port 39301, mock `dsh` path), synthetic
-  loopback mock with DSH-shaped cookie. Startup tray labels observed: `Focus window`,
-  `Status: Connected`, `Restart WebUI`, `Settings…`, `Quit`; main window visible (width
-  1281); WebUI marker `R3_MOCK_WEBUI_OK`; `document.cookie` empty (HttpOnly); footer
-  READY. Cross-origin (`http://localhost:39301/frame`): notifications denied, microphone
-  `NotAllowedError`, geolocation denied. Main origin: notifications denied, geolocation
-  denied, camera `NotFoundError` (no device; not counted as a permission-denial proof).
-  `window.open` null and top-level localhost navigation blocked (log
-  `navigation blocked`). Close-to-tray hides; tray status `Connected (window hidden)`;
-  tray Open restores focus. Second launch via PowerShell: `SECOND_PID=22992` exited and
-  the primary window was visible with `starts=1` (the driver's status entry is a false
-  negative because PowerShell printed a blank `ExitCode`; the detail satisfies the
-  check). Tray Restart replaces PID 304646 with 304913 (starts 2). Killing the recorded
-  mock yields recovery to PID 305166 (starts 3). Update window read-only: installed
-  `0.2.1-rc.5`, target `0.4.0-rc.9`, manager/scope unknown, `commands: []`,
-  `runAvailable:false`, Run/commands hidden; **Check again not pressed**. Microphone
-  deny/allow both fail with no dialog (B2). Quit: app exits 0, mock PID 305166 is dead
-  at 2 s and 7 s, port 39301 free, `starts` stays 3 (B1). Profile isolation and log
-  redaction checks pass.
-- External final: fresh profile on port 39302 with a synthetic external `dsh web`
-  started outside the app (PID 306566, `starts=1`). Cold start waited up to 20 s, got
-  rejected session, ended terminal `session-expired`; first-run overlay hidden (B4).
-  Tray Open made the splash sign-in form (`#token-url`, `#authorize-submit`) available;
-  submitting the pasted `dsh web:` line exchanged token (status 200), logged
-  `external backend re-authorized with a pasted startup URL`, attached to PID 306566
-  and reached READY with the same `starts=1`. After a synthetic secret rotation, health
-  probes returned 401 twice, recovery returned to `session-expired` with the splash
-  visible (main window visible), and a pasted new URL re-attached to the same PID 306566
-  with `starts=1`. Keepalive liveness warnings repeated every 10 s (B3). Attached Quit
-  left the external PID 306566 alive with `starts=1` and port 39302 listening; the app
-  exited 0. The observed keepalive (`sleep 2147483647`, PID 602) was a pre-existing
-  distribution keepalive owned by the already-running installed DSH WSL app (Windows
-  `wsl.exe` parent was that installed app, started before this test) and was reused by
-  the candidate; the run therefore does not establish the Quit fate of a keepalive
-  spawned by the candidate itself. The live app and its keepalive were not modified.
-- Foreign final: fresh profile on port 39303 with `python3 -m http.server` on
-  `127.0.0.1:39303` (PID 308281) and a valid executable dummy `dsh` path. App ended
-  `port-collision` ("service this app does not own") in about 1 s; no attach/spawn/
-  signal; no `external-backend.json`; first-run overlay hidden (B4); listener PID 308281
-  stayed alive and returned HTTP 200 after refusal and after Quit.
-- Not run: real live DSH/Ubuntu installation or update (forbidden by scope); pause/stop
-  and console Run paths (mock plan is copy-only with `runAvailable:false`; no real
-  installation changed); installer install/uninstall runtime; packaged normal launch
-  (blocked by C: profile resolution); real microphone capture; isolated Quit survival
-  of a keepalive spawned by the candidate (a pre-existing distribution keepalive was
-  reused). Live DSH compatibility is not proven by mock tests.
+| Native case | Checks | Result |
+|---|---:|---|
+| Owned backend, phase 1 (startup, B1/B2, tray, restart, recovery, read-only update plan, profile bounds/redaction) | 19/19 | **PASS** |
+| Owned backend, phase 2 (adopt surviving exact backend/helper, second Quit, candidate cleanup) | 4/4 | **PASS** |
+| External attached backend (B4 first-run sign-in, B3 candidate keepalive identities/stability/re-arm, attached Quit survival, cleanup) | 7/7 | **PASS** |
+| Foreign listener on profile port | 3/3 | **PASS** |
+| B4 first-run missing `dsh` | 2/2 | **PASS** |
+| B4 open-window backend error | 3/3 | **PASS** |
+| B4 hidden-in-tray backend error and Tray Open | 5/5 | **PASS** |
+| Manual update window with mock npm | 5/5 | **PASS** |
+| **Total** | **48/48** | **PASS** |
+
+Detailed observations:
+
+- **Owned phase 1:** tray labels (`Focus window`, `Status: Connected`, `Restart WebUI`,
+  `Settings…`, `Quit`), hidden helper and hidden `wsl.exe` with MainWindowHandle 0, main
+  window visible (width 1281), WebUI marker `R3_MOCK_WEBUI_OK`, `document.cookie` empty
+  (HttpOnly), footer READY, cross-origin iframe notifications/media/geolocation denied,
+  main-origin notifications/geolocation denied and camera `NotFoundError`. B2 microphone
+  deny/allow/consent-reuse/reload-revocation all satisfy the trace and dialog counts
+  described above. `window.open` is null and top-level cross-origin navigation is blocked
+  with a `navigation blocked` log entry. Close-to-tray hides; Tray Open restores focus.
+  A real second launch exits with code 0 in about 2.4 s, leaves the primary window
+  visible and `starts=1`. Tray Restart replaces the backend PID (starts 2); killing the
+  mock triggers recovery to a new PID (starts 3) with the old helper gone and a new hidden
+  helper. Read-only update plan shows installed `0.2.1-rc.5`, target `0.4.1-alpha.1`,
+  manager unknown for the mock path, `commands: []`, `runAvailable:false`, Run hidden and
+  backend unchanged. Quit leaves the owned backend alive at 2/7/20 s with the same PID,
+  start time, port and starts, helper alive and hidden, app gone and launch script exited.
+- **Owned phase 2:** relaunch adopts the exact surviving backend PID/start identity and
+  `starts=3`, logs `found the app-owned backend` and `reusing app-owned backend`, reuses
+  the existing hidden helper without a duplicate, and a second Quit keeps both alive for
+  15 s. Cleanup kills only the candidate backend; the helper exits; the live pre-existing
+  keepalive remains alive.
+- **External attach:** first run with a profile previously attached to an external
+  backend ends `session-expired`; the splash is visible and focused at width 440 and the
+  log records the session expiry. Submitting the synthetic `dsh web:` line through the
+  splash form reaches the app, logs `external backend re-authorized with a pasted startup
+  URL` and `attached to the running backend`, shows tray status
+  `Connected — not managed`, keeps `starts=1` and the same external PID. The candidate
+  keepalive has distinct Linux and Windows helper identities, is the only marked sleep,
+  and 25 s of health ticks produce no false warning or re-arm. Killing only the candidate
+  Linux keepalive is detected and re-armed once with a new Linux PID and helper; the
+  external PID and `starts=1` do not change. Attached Quit keeps the external backend,
+  candidate keepalive and helper alive for 15 s with the app gone; cleanup removes only
+  candidate processes and leaves the live pre-existing keepalive alive.
+- **Foreign listener:** a non-DSH Python HTTP server on the profile port returns HTTP 200
+  before and after refusal; the app ends `port-collision` in about one second with no
+  attach, spawn or signal, no `external-backend.json` and no `mock.log`; the first-run
+  splash is visible and focused. The listener PID and start time are unchanged after
+  refusal and Quit, and its port is released only by test cleanup.
+- **B4 first-run/open/hidden:** missing `dsh` shows `dsh-missing` with a visible, focused
+  splash; open-window backend exit shows a visible, focused overlay with the terminal
+  message; hidden-in-tray backend exit leaves all windows hidden and unfocused, and Tray
+  Open then shows and focuses the overlay. No focus stealing while hidden.
+- **Manual update window with mock npm:** the mock installation is reported as npm user
+  prefix `/tmp/r3-rew-update/prefix`, installed `0.2.1-rc.5`, target `0.4.1-alpha.1`,
+  one exact install command, `runAvailable:true`, rendered in the real update window.
+  A wrong confirmation id and a command list altered to `@deepseek-ai/dsh@9.9.9` are both
+  refused with `the update window is out of date; check it again`; backend PID/start/starts,
+  version, npm calls and update logs are unchanged. The valid run is started by clicking
+  the window's real Run in WSL console button. Log order shows pause, stop of the old PID,
+  the mock npm install, resume, a cold-started new backend with a new PID/start
+  (`starts=2`, version `0.4.1-alpha.1`) and `console update finished: code=0 success=true
+  installed=0.4.1-alpha.1 backend=READY`. The window shows `Updated`, the installed message
+  and the log path; the rollback line stays hidden on success; after re-probe the window
+  shows installed `0.4.1-alpha.1` and state `installed`. The generated update log contains
+  the target install and `exit code: 0`; only that generated log was removed afterwards,
+  leaving three pre-existing logs untouched. Candidate backend cleanup leaves the live
+  pre-existing keepalive alive.
+- Not run: real live DSH installation/update or systemd/sudo commands (forbidden by scope;
+  only a synthetic mock npm and mock DSH were used); real microphone capture; packaged
+  portable/installer normal launch (blocked by C: profile resolution); installer
+  install/uninstall runtime; code signing; real WSL/DSH version compatibility. No
+  real-backend compatibility or packaged-runtime pass is claimed.
+
+## Dependency audit applicability
+
+Fresh `npm audit --json` exits 1 with 27 advisories: 14 critical, 2 high, 11 moderate.
+The project has no runtime npm `dependencies`; `prod: 1` is the root package. All 27
+advisory chains belong to build, test, lint or packaging tooling (for example
+`electron-builder`, `app-builder-lib`, `@electron/rebuild`, `@electron/universal`,
+`cross-spawn`, `tar`/`node-gyp`, `eslint`/`@typescript-eslint`, `vitest`/`vite`,
+`minimatch`, `semver`). The shipped `app.asar` contains only `/dist/**` and
+`/package.json`, with no `node_modules`, so those dev-only packages are not shipped in the
+application payload; this is not a claim of zero CVEs. Electron itself is not audited by
+`npm audit`. The build/package chain uses pinned dev dependencies and fixed trusted inputs;
+no blind mass dependency upgrade was performed.
 
 ## Artifacts (F:, unsigned)
 
-Built with `npm run dist` on the candidate source tree; artifacts are gitignored under
-`out/r3-native/release` and not published. Hashes are for the locally built files; CI and
-another build may differ.
+Built from source commit `bd3c3ed` with `npm run dist` on F:; artifacts are gitignored
+under `out/r3-native/release` and not published. Hashes are for this local build; CI and
+another build may differ. Local dist did not create `SHA256SUMS.txt`; the CI workflow does.
 
 | Artifact | Bytes | SHA-256 | Authenticode |
 |---|---:|---|---|
-| `DSH-WSL-0.1.0-beta.19-x64-Portable.exe` | 102411045 | `7e791bbb6076ea10f76dd36e5d941070ef91a71e4e8dffb6de06fef33416193b` | NotSigned |
-| `DSH-WSL-0.1.0-beta.19-x64-Setup.exe` | 102576987 | `760c2428fc8db25d25cd1c87e3d46ff091d12968c90c5293b56fb3508516226a` | NotSigned |
-| `win-unpacked/DSH WSL.exe` | 249832448 | `8166bd9e0b09b7fa74686ccb44172dc6d8527c9f17d69c13349ddf0efdebdd81` | NotSigned |
-| `win-unpacked/resources/app.asar` | — | `42ce1c5e7709ae21b80e2411ff15c2b0117fbd4b029170833457e47d58315543` | n/a |
+| `DSH-WSL-0.1.0-beta.19-x64-Portable.exe` | 102413471 | `6760a5a2a60b67f951b0a995b04250a6b5d4f6bc620cf48ea9d5415436c97093` | NotSigned |
+| `DSH-WSL-0.1.0-beta.19-x64-Setup.exe` | 102579421 | `191a7a5cf4c2bbdcf6d7d88f3484355a91040be0b2c554f2267a9b2be4ff5c8b` | NotSigned |
+| `win-unpacked/DSH WSL.exe` | 249832448 | `9bcbc8ab402c636bdd7426043f1d2ceedcbafdfef77555fbee493b47a22db78e` | NotSigned |
+| `win-unpacked/resources/app.asar` | 394586 | `8743b82808842e29cc72c912cf6a1552bdc5206446b674785675b6975eb0f990` | n/a |
 
-The two installer/portable hashes are build-instance-specific: two builds of the same
-source tree (before and after a docs-only commit) produced different sizes/hashes for
-`Portable`/`Setup` (the first build: 102411041/102576985 bytes, hashes
-`83107951…`/`ab6eb7cd…`) while `app.asar` and `win-unpacked/DSH WSL.exe` were byte-identical.
-The table records the build made for this candidate; docs/evidence-only commits do not
-enter `dist`, `app.asar` or either installer payload.
-
-`app.asar` has 35 entries (`/dist/**`, `/package.json`); no `dist/test/**` and no `.map`.
-Unsigned artifacts are not signed by having a SHA-256; signing and stable vs next beta
-remain owner decisions.
+`app.asar` has 35 entries (`/dist/**`, `/package.json`); no `dist/test/**`, no `.map`, no
+`node_modules`. Unsigned artifacts are not signed by having a SHA-256; signing and stable
+vs next beta remain owner decisions.
 
 ## Nine-finding matrix
 
-| ID | Status on this candidate | Evidence |
+| ID | Status on rework #1 | Evidence |
 |---|---|---|
-| P1-1 | **PASS** (source/unit; native update pause/stop NOT_RUN) | R1 regression suite green; read-only update plan on native mock showed target/snapshot fields and hidden Run; no update executed |
-| P1-2 | **PASS** (source/unit; no real install) | R1 regression suite green; native read-only plan refuses unknown manager/scope (`commands: []`, `runAvailable:false`); no global npm/pnpm invoked |
-| P1-3 | **FAIL / BLOCKED** | Stop/proof unit suite green, foreign/external never signalled in native checks; **but Quit violates the accepted lifecycle contract**: the app-owned backend exits with Electron (B1). Native evidence overrides the unit-only claim. |
-| P2-1 | **FAIL / BLOCKED** | Cross-origin iframe, notifications, geolocation and camera denials pass; camera is device-absent; trusted microphone path denied before dialog due origin-shape mismatch (B2). Native permission acceptance is not met. |
-| P2-2 | **PASS** | R2 regression suite green; native startup/refresh/re-auth token exchanges returned 200 on exact loopback and loaded the WebUI; no token in app/mock logs |
-| P2-3 | **PASS** | R2 regression suite green; isolated profile under F:, WSL fixture dirs `700`, state `600`, no foreign-root writes; userData/logs diagnostics as listed above |
-| P2-4 | **PASS** | R2 regression suite green; bounded output/redaction tests; synthetic token/cookie absent from app and mock logs; diagnostics bounded |
-| P3-1 | **PASS** | `tests/wsl-args.test.ts` fixture pins `LC_ALL=C` locally; Linux `npm run verify` passes under default locale and `LC_ALL=C` (614/614 each), no global locale change |
-| P3-2 | **PASS (docs) / candidate blocked elsewhere** | README/README.ru/docs/spec/update/packaging label release status and candidate behavior; docs check 15 files/64 links/0 problems; README adds an explicit R3 BLOCKED status banner so intended behavior is not presented as verified. |
+| P1-1 | **PASS** (mock npm native flow; no real install) | R1 update tests green; native read-only plan and mock-npm pause/stop/resume run succeeded; stale/confirmation mismatch rejected before side effects |
+| P1-2 | **PASS** (source/unit; no real install) | R1 regression suite green; native mock plan names only the exact npm prefix command; no global npm/pnpm invoked on the real system |
+| P1-3 | **PASS** (native owned + external + foreign) | Owned Quit survival and exact adoption; external backend never signalled; foreign listener never signalled or adopted |
+| P2-1 | **PASS** (native trusted permission flow) | Microphone deny/allow/consent-reuse/reload-revocation with real Electron origin details; cross-origin denials preserved; camera device-absent noted |
+| P2-2 | **PASS** | Startup/refresh/re-auth token exchanges returned 200; no token, query token or cookie in app/mock logs |
+| P2-3 | **PASS** | Isolated F: profiles, mode `700`/`600` fixture dirs, no foreign-root writes; userData/log paths bounded and redacted in evidence |
+| P2-4 | **PASS** | Bounded output/redaction tests; synthetic tokens/cookies absent from app and mock logs; secret scan clean |
+| P3-1 | **PASS** | `tests/wsl-args.test.ts` pins `LC_ALL=C`; Linux verify passes under default and C locale (630/630 each) with no global locale change |
+| P3-2 | **PASS (docs; independent verdict pending)** | README/README.ru banners accurately label rework #1 as awaiting independent review and not stable-ready; evidence rewritten; docs check passes; no `ROADMAP.md` change |
 
 ## Residual limitations and next action
 
-- Candidate verdict recommendation: **BLOCKED**. Do not merge as stable-ready, tag or
-  publish. Native acceptance found regressions in accepted R1/R2 behavior; source-level
-  green tests are insufficient.
-- Repair round (same PR, separate from P3 scope): fix B1 app-owned launcher lifetime,
-  B2 origin normalization + native-shape test, B4 error-overlay visibility, and the
-  non-blocking B3 keepalive liveness check; then re-run the full exact-HEAD matrix,
-  including packaged runtime if possible. The current evidence and PR contain no
-  fabricated pass.
-- Not proven even after source gates: real DSH version compatibility, packaged
-  portable/installer runtime (C: profile resolution), pause/stop/console update, real
-  microphone capture, code signing, isolated Quit survival of a candidate-spawned
-  keepalive (reused pre-existing keepalive in the final run).
+- Independent Dot verdict is pending. Do not merge as stable-ready, tag, release or
+  publish. Rework #1 is a candidate repair, not an acceptance verdict.
+- Packaged portable/installer runtime remains **BLOCKED** by the C: profile contract:
+  packaged `appData`/`userData` resolve under the C: user profile even with `APPDATA`
+  overridden to F:; normal packaged launch was not performed to avoid C: writes.
+- Not proven even with this rework: real DSH version compatibility; real npm/pnpm updates,
+  systemd units or sudo paths; real microphone capture; packaged runtime; installer
+  install/uninstall; code signing. The update flow was proven only with a synthetic mock
+  npm and mock DSH. Keepalive evidence now includes a candidate-spawned keepalive in the
+  external attach run; the pre-existing live keepalive was never modified.
+- Next action: wait for the independent Dot verdict on the final HEAD recorded in PR #69.
+  If accepted, the owner separately decides on merge/signing/packaged-runtime handling;
+  if not, address findings in a further rework round and re-run the exact-HEAD matrix.
