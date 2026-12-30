@@ -104,11 +104,12 @@ pause flag:
   start time is never substituted from a later probe, and stopping a launcher whose
   PID was never observed is only a best-effort request: without a recorded Linux PID
   the handle can be cleared only on explicit startup-failure evidence from the
-  launcher (a spawn failure, or the wrapper's documented pre-`exec` failure status
-  before any PID was announced). A pre-stop launcher disconnect without that
-  evidence or a close caused by `stop()` is unverified termination, so the handle and
-  proof stay and Retry does not start a second backend beside it; a PID announced
-  before the close is adopted and checked by the fail-closed probe. Attached or foreign processes never receive a signal, and
+  launcher (a confirmed spawn failure with no child PID, or the wrapper's documented
+  pre-`exec` failure status before any PID was announced). A pre-stop launcher
+  disconnect without that evidence or a close caused by `stop()` is unverified
+  termination, so the handle and proof stay and Retry does not start a second backend
+  beside it; a PID announced before the close is adopted and checked by the fail-closed
+  probe. Attached or foreign processes never receive a signal, and
   clearing a record touches only the record naming the stopped PID;
 - recovery, health checks, hand-back and the distribution keepalive re-arm all stay
   quiet. Left running, the supervisor would read the unit stop as a lost backend and

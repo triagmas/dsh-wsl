@@ -32,6 +32,21 @@ class ResultChild extends EventEmitter {
   unref(): void {}
 }
 
+class ControlledChild extends EventEmitter {
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+
+  constructor(readonly pid: number | undefined) {
+    super();
+  }
+
+  kill(): boolean {
+    return true;
+  }
+
+  unref(): void {}
+}
+
 function logger(): Logger {
   const noop = (): void => undefined;
   return { info: noop, warn: noop, error: noop, debug: noop } as unknown as Logger;
@@ -121,6 +136,43 @@ describe('gateway launcher startup-failure evidence', () => {
     expect(await pid).toBe(4242);
     const info = await exit;
     expect(info.code).toBe(65);
+    expect(info.startupFailed).not.toBe(true);
+  });
+
+  it('reports explicit startup failure only when the child could not be spawned at all', async () => {
+    const child = new ControlledChild(undefined);
+    const gateway = createWslGateway({
+      log: logger(),
+      spawnImpl: (() => child) as never,
+    });
+    const handle = gateway.startServer({ ...request });
+    child.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }));
+    expect(await handle.pid).toBeNull();
+    expect(await handle.exited).toMatchObject({ code: null, signal: null, startupFailed: true });
+  });
+
+  it('does not treat a post-spawn child error as confirmed spawn failure before the PID marker', async () => {
+    const child = new ControlledChild(4242);
+    const gateway = createWslGateway({
+      log: logger(),
+      spawnImpl: (() => child) as never,
+    });
+    const handle = gateway.startServer({ ...request });
+    child.emit('error', Object.assign(new Error('kill failed'), { code: 'EINVAL' }));
+    let settled = false;
+    void handle.exited.then(() => {
+      settled = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(settled).toBe(false);
+
+    // The child is still alive after the post-spawn error and can still report
+    // its PID marker; the later close is an ordinary launcher exit.
+    child.stdout.write('__dsh_web_shell_pid__ 4242\n');
+    expect(await handle.pid).toBe(4242);
+    child.emit('close', 0, null);
+    const info = await handle.exited;
+    expect(info).toMatchObject({ code: 0, signal: null });
     expect(info.startupFailed).not.toBe(true);
   });
 });

@@ -52,10 +52,11 @@ export interface ExitInfo {
   signal: string | null;
   /**
    * Present and true only when the launcher itself gave explicit evidence that
-   * no Linux backend was started: the `wsl.exe` spawn failed, or the wrapper
-   * exited with one of its documented pre-`exec` failure statuses before it
-   * announced a PID. A launcher close on its own (including a disconnect or a
-   * close caused by `stop()`) is not such evidence.
+   * no Linux backend was started: the `wsl.exe` spawn was confirmed failed (no
+   * child PID ever existed), or the wrapper exited with one of its documented
+   * pre-`exec` failure statuses before it announced a PID. A launcher close on
+   * its own (including a disconnect or a close caused by `stop()`) and a
+   * post-spawn child error are not such evidence.
    */
   startupFailed?: boolean;
 }

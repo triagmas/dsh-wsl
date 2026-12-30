@@ -310,6 +310,11 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         env: { ...process.env, WSL_UTF8: '1' },
       }) as unknown as ChildProcessWithoutNullStreams;
 
+      // Node also emits `error` for an already-spawned child (for example a
+      // failed kill). Only a child that never got a PID is a confirmed spawn
+      // failure; a post-spawn error must leave the launcher lifecycle to the
+      // real close event and never mark cleanup as proven.
+      const spawned = typeof child.pid === 'number';
       const collected: string[] = [];
       const listeners = new Set<(line: string) => void>();
       const stdoutBuffer = new LineBuffer();
@@ -349,11 +354,21 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
       // lifecycle, including a close caused by `stop()` killing it. It is not a
       // Linux PID probe: proof about the backend comes only from `probeProcess`.
       const exited = new Promise<ExitInfo>((resolve) => {
-        child.once('error', (error: NodeJS.ErrnoException) => {
-          if (!pidSettled) {
-            pidSettled = true;
-            resolvePid(null);
+        // Keep this listener attached: a child can report more than one
+        // non-fatal error (for example a failed kill) while it is still alive.
+        child.on('error', (error: NodeJS.ErrnoException) => {
+          if (spawned) {
+            options.log.error(`backend child error after spawn: ${error.code ?? error.message}`);
+            // The child may still be running and can still announce a PID or
+            // close later; this error is not proof of a failed launch.
+            return;
           }
+          if (pidSettled) {
+            options.log.error(`backend spawn failed: ${error.code ?? error.message}`);
+            return;
+          }
+          pidSettled = true;
+          resolvePid(null);
           options.log.error(`backend spawn failed: ${error.code ?? error.message}`);
           resolve({ code: null, signal: null, startupFailed: true });
         });
