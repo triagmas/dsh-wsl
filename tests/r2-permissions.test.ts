@@ -6,7 +6,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { decidePermission } from '../src/main/core/navigation.js';
+import { decidePermission, microphoneRequestEligible } from '../src/main/core/navigation.js';
 
 const ORIGIN = 'http://127.0.0.1:3080';
 
@@ -17,6 +17,7 @@ interface PermissionContext {
   fromBackendContents: boolean;
   windowVisible: boolean;
   requestingOrigin: string | null;
+  userConsent: boolean;
 }
 
 function context(overrides: Partial<PermissionContext> = {}): PermissionContext {
@@ -32,6 +33,7 @@ function context(overrides: Partial<PermissionContext> = {}): PermissionContext 
     fromBackendContents: true,
     windowVisible: true,
     requestingOrigin: ORIGIN,
+    userConsent: true,
     ...overrides,
   };
 }
@@ -227,6 +229,34 @@ describe('R2 permission policy', () => {
     }
   });
 
+
+  it('requires explicit user consent even when the window is visible and the trusted context holds', () => {
+    expect(decidePermission(context({ userConsent: false }) as never)).toBe(false);
+    expect(decidePermission(context({ windowVisible: true, userConsent: false }) as never)).toBe(false);
+    expect(decidePermission(context({ windowVisible: true, userConsent: true }) as never)).toBe(true);
+    // Consent never widens the origin/frame/media boundaries.
+    expect(
+      decidePermission(context({ userConsent: true, requestingOrigin: 'http://127.0.0.1:3081' }) as never),
+    ).toBe(false);
+    expect(
+      decidePermission(
+        context({
+          userConsent: true,
+          details: {
+            isMainFrame: true,
+            requestingUrl: `${ORIGIN}/`,
+            securityOrigin: ORIGIN,
+            mediaTypes: ['audio', 'video'],
+          },
+        }) as never,
+      ),
+    ).toBe(false);
+    expect(decidePermission(context({ userConsent: true, windowVisible: false }) as never)).toBe(false);
+    expect(microphoneRequestEligible(context({ userConsent: false }) as never)).toBe(true);
+    expect(microphoneRequestEligible(context({ windowVisible: false }) as never)).toBe(false);
+    expect(microphoneRequestEligible(context({ fromBackendContents: false }) as never)).toBe(false);
+  });
+
   it('refuses microphone access while the app window is hidden', () => {
     expect(decidePermission(context({ windowVisible: false }) as never)).toBe(false);
     expect(
@@ -247,13 +277,21 @@ describe('R2 permission policy', () => {
     const windows = readFileSync(new URL('../src/main/electron/windows.ts', import.meta.url), 'utf8');
     expect(windows).toContain('private permissionAllowed(');
     expect(windows).toMatch(/webContents\s*===\s*backend\.webContents/);
-    expect(windows).toContain('activeOrigin: this.options.origin()');
+    expect(windows).toContain('const activeOrigin = this.options.origin()');
+    expect(windows).toContain('activeOrigin,');
     expect(windows).toContain('fromBackendContents:');
     expect(windows).toContain('windowVisible: this.isMainVisible()');
-    expect(windows).toContain('callback(this.permissionAllowed(webContents, permission, details, null))');
+    expect(windows).toContain('this.handlePermissionRequest(webContents, permission, details, callback)');
     expect(windows).toContain("this.permissionAllowed(webContents, permission, details, requestingOrigin)");
     expect(windows).not.toContain('callback(decidePermission(permission, details))');
     expect(windows).not.toContain('decidePermission(permission, details),');
+    expect(windows).toContain('userConsent: this.hasMicrophoneConsent(webContents, activeOrigin)');
+    expect(windows).toContain('microphoneRequestEligible(base)');
+    expect(windows).toContain('dialog.showMessageBox(parent, {');
+    expect(windows).toContain('defaultId: 1');
+    expect(windows).toContain('cancelId: 1');
+    expect(windows).not.toContain('userConsent: this.isMainVisible()');
+    expect(windows).not.toContain('userConsent: this.isMainFocused()');
     // The view keeps its hardened Chromium settings.
     expect(windows).toContain('sandbox: true');
     expect(windows).toContain('webSecurity: true');

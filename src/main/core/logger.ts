@@ -114,7 +114,17 @@ export function createLogger(filePath: string, options: { console?: boolean; lev
     tail: (maxLines) => {
       const tail = readTailText(filePath, MAX_TAIL_READ_BYTES);
       if (tail.text === '') return '';
-      return tail.text.split('\n').slice(-Math.max(1, maxLines)).join('\n');
+      // A suffix read can begin in the middle of a line (for example inside a
+      // legacy raw token). Fail closed on that fragment, then redact what is
+      // left: lines written by this logger are already redacted, but an
+      // externally appended or pre-existing raw line must not surface either.
+      let text = tail.text;
+      if (tail.truncated) {
+        const newline = text.indexOf('\n');
+        text = newline >= 0 ? text.slice(newline + 1) : '';
+      }
+      if (text === '') return '';
+      return redactSecrets(text).split('\n').slice(-Math.max(1, maxLines)).join('\n');
     },
   };
 }

@@ -13,6 +13,7 @@ import type { Logger } from '../core/logger.js';
 import type { ProcessProbeOutcome, SignalOutcome } from './output.js';
 import { parseDshVersion } from '../core/versions.js';
 import { describeError } from '../core/diagnostics.js';
+import { redactSecrets } from '../backend/urls.js';
 import {
   BoundedByteBuffer,
   BoundedTextTail,
@@ -66,6 +67,8 @@ export interface CommandResult {
   code: number | null;
   stdout: string;
   stderr: string;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
 }
 
 export interface WslGatewayOptions {
@@ -94,12 +97,47 @@ const MAX_COLLECTED_CHARS = 512 * 1024;
 const MAX_STDERR_TAIL_CHARS = 4000;
 const LINE_FEED_SLICE = 16 * 1024;
 
-/** Cap a UI hint to its last `max` characters without dropping the newest error. */
+/** Redact first, then cap a UI hint to its newest `max` characters. */
 function capHint(text: string, max = MAX_ERROR_HINT_CHARS): string | null {
-  const trimmed = text.trim();
-  if (trimmed === '') return null;
-  if (trimmed.length <= max) return trimmed;
-  return `…${trimmed.slice(-(max - 1))}`;
+  const redacted = redactSecrets(text).trim();
+  if (redacted === '') return null;
+  if (redacted.length <= max) return redacted;
+  return `…${redacted.slice(-(max - 1))}`;
+}
+
+/**
+ * Choose the stream an error hint should describe. If that stream's bounded
+ * byte capture dropped earlier bytes, its first retained line can start in the
+ * middle of a secret or command line whose identifying prefix is gone. Fail
+ * closed on that fragment by dropping through the first newline before any
+ * hint is built; complete lines after it are still redacted and reported.
+ */
+function safeCommandHintSource(result: CommandResult): { text: string; truncated: boolean } {
+  if (result.stderr !== '') {
+    return { text: result.stderr, truncated: result.stderrTruncated === true };
+  }
+  return { text: result.stdout, truncated: result.stdoutTruncated === true };
+}
+
+function boundedCommandText(result: CommandResult): string {
+  const source = safeCommandHintSource(result);
+  if (!source.truncated) return source.text;
+  const newline = source.text.indexOf('\n');
+  return newline < 0 ? '' : source.text.slice(newline + 1);
+}
+
+function lastLinesHint(result: CommandResult, max = MAX_ERROR_HINT_CHARS): string | null {
+  return capHint(boundedCommandText(result).split(/\r?\n/).slice(-2).join(' '), max);
+}
+
+function wholeHint(result: CommandResult): string | null {
+  return capHint(boundedCommandText(result));
+}
+
+function lastLineHint(result: CommandResult, max = MAX_ERROR_HINT_CHARS): string | null {
+  const text = boundedCommandText(result).trim();
+  if (text === '') return null;
+  return capHint(text.split('\n').pop() ?? '', max);
 }
 
 /**
@@ -224,13 +262,15 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
           code,
           stdout: stripAnsi(decodeWslOutput(stdoutBuffer.toBuffer())),
           stderr: stripAnsi(decodeWslOutput(stderrBuffer.toBuffer())),
+          stdoutTruncated: stdoutBuffer.droppedBytes > 0,
+          stderrTruncated: stderrBuffer.droppedBytes > 0,
         });
       });
     });
 
   const ensureSuccess = (result: CommandResult, message: string): CommandResult => {
     if (result.code !== 0) {
-      const detail = capHint((result.stderr || result.stdout).split(/\r?\n/).slice(-2).join(' '));
+      const detail = lastLinesHint(result);
       throw new ShellError('unexpected', message, detail);
     }
     return result;
@@ -243,7 +283,7 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         throw new ShellError(
           'wsl-missing',
           'WSL did not report any distributions.',
-          capHint(result.stderr || result.stdout) ?? 'Run "wsl --install" and try again.',
+          wholeHint(result) ?? 'Run "wsl --install" and try again.',
         );
       }
       return parseDistroList(result.stdout);
@@ -271,8 +311,7 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         throw new ShellError(
           'unexpected',
           'The isolated backend environment could not be created inside WSL.',
-          capHint((result.stderr || result.stdout).split(/\r?\n/).slice(-2).join(' ')) ??
-            'Check permissions of the runtime root in Settings.',
+          lastLinesHint(result) ?? 'Check permissions of the runtime root in Settings.',
         );
       }
       options.log.info(`isolated environment ready: ${result.stdout.trim().split('\n').pop() ?? root}`);
@@ -539,9 +578,9 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
       if (result.code !== 0) {
         options.log.warn(`dsh --version did not report a version (code=${result.code ?? 'null'})`);
         // One stderr line is enough to tell a missing runtime from a bad CLI.
-        const tail = (result.stderr || result.stdout).trim().split('\n').pop();
-        if (tail !== undefined && tail !== '') {
-          options.log.debug(`dsh --version output: ${capHint(tail, 300) ?? ''}`);
+        const tail = lastLineHint(result, 300);
+        if (tail !== null) {
+          options.log.debug(`dsh --version output: ${tail}`);
         }
         return null;
       }

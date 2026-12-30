@@ -125,6 +125,7 @@ describe('navigation policy', () => {
         fromBackendContents: true,
         windowVisible: true,
         requestingOrigin: origin,
+        userConsent: true,
       });
     expect(permission('fullscreen')).toBe(true);
     expect(permission('clipboard-sanitized-write')).toBe(true);
@@ -143,6 +144,7 @@ describe('navigation policy', () => {
         fromBackendContents: true,
         windowVisible: true,
         requestingOrigin: origin,
+        userConsent: true,
       });
     expect(media({ mediaTypes: ['audio'] })).toBe(true);
     expect(media({ mediaType: 'audio' })).toBe(true);

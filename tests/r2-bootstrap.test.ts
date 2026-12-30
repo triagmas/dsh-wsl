@@ -71,17 +71,47 @@ interface CookieSetDetails {
   value: string;
   path?: string;
   httpOnly?: boolean;
+  sameSite?: string;
+  expirationDate?: number;
+}
+
+interface StoredCookie {
+  name: string;
+  value: string;
+  path: string;
+  httpOnly: boolean;
+  sameSite: string;
+  session: boolean;
+  hostOnly: boolean;
+  expirationDate?: number;
 }
 
 class FakeSession {
-  private readonly jar = new Map<string, string>();
+  private readonly jar = new Map<string, StoredCookie>();
   readonly cookies = {
+    get: async (filter: { url?: string; name?: string }): Promise<StoredCookie[]> =>
+      [...this.jar.values()].filter((cookie) => filter.name === undefined || cookie.name === filter.name),
     set: async (details: CookieSetDetails): Promise<void> => {
-      this.jar.set(details.name, details.value);
+      this.jar.set(details.name, {
+        name: details.name,
+        value: details.value,
+        path: details.path ?? '/',
+        httpOnly: details.httpOnly ?? false,
+        sameSite: details.sameSite ?? 'unspecified',
+        session: details.expirationDate === undefined,
+        hostOnly: true,
+        ...(details.expirationDate === undefined ? {} : { expirationDate: details.expirationDate }),
+      });
     },
-    get: (name: string): string | undefined => this.jar.get(name),
+    remove: async (_url: string, name: string): Promise<void> => {
+      this.jar.delete(name);
+    },
   };
   readonly calls: Array<{ url: string; init?: Record<string, unknown> }> = [];
+
+  value(name: string): string | undefined {
+    return this.jar.get(name)?.value;
+  }
 
   async fetch(url: string, init?: Record<string, unknown>): Promise<Response> {
     this.calls.push({ url, ...(init === undefined ? {} : { init }) });
@@ -89,7 +119,7 @@ class FakeSession {
     if (this.jar.size > 0) {
       headers.set(
         'cookie',
-        [...this.jar.entries()].map(([name, value]) => `${name}=${value}`).join('; '),
+        [...this.jar.values()].map((cookie) => `${cookie.name}=${cookie.value}`).join('; '),
       );
     }
     return await fetch(url, { ...(init as RequestInit | undefined), headers });
@@ -123,7 +153,7 @@ describe('R2 bootstrap token exchange', () => {
         tokenHits += 1;
         res.writeHead(303, {
           Location: './',
-          'Set-Cookie': 'dsh_session=synthetic-cookie; HttpOnly; Path=/',
+          'Set-Cookie': 'dsh_session=synthetic-cookie; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
         });
         res.end();
         return;
@@ -150,7 +180,7 @@ describe('R2 bootstrap token exchange', () => {
     expect(tokenHits).toBe(1);
     // One authenticated root request in the exchange plus the health check.
     expect(rootHitsWithCookie).toBe(2);
-    expect(session.cookies.get('dsh_session')).toBe('synthetic-cookie');
+    expect(session.value('dsh_session')).toBe('synthetic-cookie');
     expect(session.calls.some((call) => call.url === `${site.origin}/`)).toBe(true);
     expect(entries.join('\n')).not.toContain(TOKEN);
     expect(entries.join('\n')).not.toContain('synthetic-cookie');
@@ -168,7 +198,7 @@ describe('R2 bootstrap token exchange', () => {
     const site = await listen((_req, res) => {
       res.writeHead(303, {
         Location: `${foreign.origin}/`,
-        'Set-Cookie': 'dsh_session=synthetic-cookie; HttpOnly; Path=/',
+        'Set-Cookie': 'dsh_session=synthetic-cookie; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
       });
       res.end();
     });
@@ -194,7 +224,9 @@ describe('R2 bootstrap token exchange', () => {
     let hits = 0;
     const site = await listen((_req, res) => {
       hits += 1;
-      const headers: Record<string, string> = { 'Set-Cookie': 'dsh_session=x; Path=/' };
+      const headers: Record<string, string> = {
+        'Set-Cookie': 'dsh_session=x; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
+      };
       if (location !== null) headers.Location = location.replace('3080', String((res.socket?.localPort ?? 3080) as number));
       res.writeHead(303, headers);
       res.end();
@@ -220,7 +252,7 @@ describe('R2 bootstrap token exchange', () => {
     const site = await listen((_req, res) => {
       res.writeHead(303, {
         Location: `http://127.0.0.1:${foreign.port}/`,
-        'Set-Cookie': 'dsh_session=x; Path=/',
+        'Set-Cookie': 'dsh_session=x; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
       });
       res.end();
     });
@@ -234,7 +266,10 @@ describe('R2 bootstrap token exchange', () => {
     let hits = 0;
     const site = await listen((_req, res) => {
       hits += 1;
-      res.writeHead(303, { Location: '/', 'Set-Cookie': 'dsh_session=x; Path=/' });
+      res.writeHead(303, {
+        Location: '/',
+        'Set-Cookie': 'dsh_session=x; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
+      });
       res.end();
     });
     const { client } = clientFor(new FakeSession());
@@ -300,7 +335,7 @@ describe('R2 bootstrap token exchange', () => {
       if (req.url === TOKEN_PATH) {
         res.writeHead(303, {
           Location: './',
-          'Set-Cookie': 'dsh_session=reauth-cookie; HttpOnly; Path=/',
+          'Set-Cookie': 'dsh_session=reauth-cookie; HttpOnly; Path=/; SameSite=Strict; Max-Age=2592000',
         });
         res.end();
         return;

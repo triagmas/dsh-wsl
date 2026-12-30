@@ -77,12 +77,17 @@ changes or removes pre-existing content — an existing `dsh-home` keeps its fil
 and modes.
 
 **Profile privacy (R2 / P2-3).** The root and every managed directory must be
-owned by the current user and have mode `0700`. Preparation checks this after
-creating or accepting the root and after each managed directory, and the start
-wrapper repeats the owner/mode check before launching. Unsafe existing state —
-another owner, any group/other permission or a filesystem such as a mapped
-DrvFS/ACL view that cannot present owner-owned `0700` — is refused with exit 68
-and a message naming the directory and the requirement. The scripts never run
+owned by the current user and have mode `0700`. Before creating anything,
+preparation identifies the filesystem of the nearest existing ancestor with
+`stat -f -c %T`; only ext2/ext3/ext4, xfs, btrfs, f2fs, tmpfs, zfs, jfs,
+reiserfs, nilfs2 and overlay are accepted. DrvFS/ACL mappings, 9p/network,
+FUSE, unknown or unidentifiable storage is refused with exit 68 and an
+explanatory message, without creating directories. Preparation then checks
+owner/mode/filesystem after accepting the root and after each managed
+directory, and the start wrapper repeats the same checks (including the
+filesystem check) before launching. Unsafe existing state — another owner, any
+group/other permission, or an unsupported filesystem — is refused with exit 68
+and a message naming the directory and requirement. The scripts never run
 `chmod`/`chown` on user paths and never delete data: the owner must correct the
 mode or choose a filesystem that supports it. This contract is data separation,
 not an OS sandbox; see the limits below.
@@ -250,16 +255,23 @@ origin. `bootstrapToken` validates the bare token URL before any request, then
 performs the redirect exchange manually and accepts only a clean same-origin
 loopback root `Location` (bounded redirects, loop rejection, exact host, port
 and scheme; a foreign or malformed `Location` is never requested). A clean
-redirect response must carry a valid `Set-Cookie`; that cookie is installed in
-the isolated Electron session with `session.cookies.set`, and the session health
-is then confirmed through `ses.fetch`. Missing cookie/redirect evidence, HTTP or
-network failure and unexpected statuses are not authentication. Electron 45's
-`ses.fetch` rejects `redirect: 'manual'` with `Redirect was cancelled`, which is
-why the manual HTTP exchange uses Node `fetch` while the cookie jar and health
-confirmation stay in the isolated Electron session. The renderer only ever
-navigates to `http://127.0.0.1:<port>/`. The token is never written to logs, UI,
-dialog text or status snapshots — `redactSecrets` runs on every log line and the
-token never leaves the module's local scope.
+redirect response must carry exactly one valid `Set-Cookie` for the host-only
+loopback root: `HttpOnly`, `SameSite=Strict`, root `Path`, no
+`Domain`/`Secure`/`Partitioned`/unknown attributes, and a positive lifetime
+(future `Expires` when present). Expired, malformed or additional cookies are
+refused before any write. Only after the redirect chain reaches the expected
+root `200` does the client snapshot the affected cookie via
+`session.cookies.get`, stage the cookie with `session.cookies.set`, and confirm
+session health through `ses.fetch`; a rejected store write or non-200 health
+result rolls the jar back with `remove`/`set` to the prior state. Missing
+cookie/redirect evidence, HTTP or network failure and unexpected statuses are
+not authentication. Electron 45's `ses.fetch` rejects `redirect: 'manual'` with
+`Redirect was cancelled`, which is why the manual HTTP exchange uses Node `fetch`
+while the cookie jar and health confirmation stay in the isolated Electron
+session. The renderer only ever navigates to `http://127.0.0.1:<port>/`. The
+token is never written to logs, UI, dialog text or status snapshots —
+`redactSecrets` runs on every log line and the token never leaves the module's
+local scope.
 
 ## Window hardening
 
@@ -306,8 +318,15 @@ channels, and it may not navigate away from `file://` or open windows.
   views/frames/origins and invalid details are denied by default. The allowlist
   is `fullscreen`, `clipboard-sanitized-write`, and microphone-only `media`
   (`audio`, no camera or unknown/combined kinds) only while the main window is
-  visible. Notifications, geolocation, MIDI, display capture and other devices
-  remain denied.
+  visible **and** the user explicitly allowed it for that exact view and
+  origin. A trusted visible microphone request opens a modal Allow/Deny dialog
+  with Deny as default and cancel action; one prompt is shared per view, and
+  only an explicit Allow followed by revalidation of the trusted view, origin,
+  window and media request establishes the grant. The grant is cleared for a
+  new backend view, a forced reload or an origin change, and the synchronous
+  permission check handler never shows UI. A visible window alone never grants
+  the microphone. Notifications, geolocation, MIDI, display capture and other
+  devices remain denied.
 - Downloads are cancelled; `will-attach-webview` is refused.
 - Close (X) hides to tray; only the tray Quit path destroys windows.
 
@@ -326,14 +345,20 @@ whitespace is normalised, launch tokens are redacted and length is capped. The
 log redacts as well, so a token can never reach a screenshot, the clipboard or a
 shared diagnostic bundle.
 
-Output is bounded end to end (R2 / P2-4): a single streamed line keeps at most
-8192 characters plus a `[truncated N chars]` marker; collected backend lines are
-capped at 2000 lines and 512 KiB with an `[output truncated: ...]` marker; the
-stderr tail keeps 4000 characters plus `[stderr truncated ...]`; command stdout
-and stderr captures keep the newest 256 KiB per stream; and an oversized error
-hint is capped to its newest characters while preserving the last error line.
-A single log message is capped and the log file is capped at 2 MiB by trimming
-the oldest bytes at a line boundary, keeping recent diagnostics and writing
+Output is bounded end to end (R2 / P2-4), and redaction runs before truncation
+on every diagnostic path: a single streamed line keeps at most 8192 characters
+plus a `[truncated N chars]` marker; collected backend lines are capped at 2000
+lines and 512 KiB with an `[output truncated: ...]` marker; the stderr tail
+keeps 4000 characters plus `[stderr truncated ...]`; command stdout and stderr
+captures keep the newest 256 KiB per stream; and an oversized error hint is
+redacted before being capped to its newest characters while preserving the last
+error line. The stderr tail tracks a secret split across stream chunks and
+swallows its continuation instead of truncating away the identifying prefix. A
+truncated command capture, a 512 KiB bounded log suffix read, or a UI display
+value redacts before capping; if a capture/suffix read starts mid-line, its
+possibly-partial first line is dropped fail-closed. A single log message is
+redacted then capped, and the log file is capped at 2 MiB by trimming the oldest
+bytes at a line boundary, keeping recent diagnostics and writing
 `[earlier log truncated]`; `tail()` reads a bounded suffix rather than the whole
 file. Redaction covers query/startup tokens, Bearer/Basic authorization, known
 provider key shapes, and key/value, JSON and environment assignments for
@@ -438,17 +463,21 @@ the planned directories, and that the single-argument helpers receive their
 parameter (a `sh -c` operand lands in `$0`, not `$1`).
 
 R2 adds focused regression suites: `tests/r2-permissions.test.ts` (trusted view
-and origin binding, main frame, visible-window voice, camera/combined/unknown
-denial), `tests/r2-bootstrap.test.ts` (clean redirect/cookie/health exchange,
-foreign host/port capture, invalid Location, loop/redirect bounds, missing
-evidence, non-loopback rejection, end-to-end external reauthorization),
-`tests/r2-profile-privacy.test.ts` (real launcher scripts in disposable homes:
-new/existing owner-only profile, unsafe root/managed modes, wrong owner, launch
-boundary rechecks, root/parent symlink replacement, no data changes) and
-`tests/r2-bounds.test.ts` (huge log/stream lines, log file cap and truncation
-markers, bounded tail and command hints, secret redaction across file/tail/
-console). R1's console-update tests were extended with a race where a saved
-backend record appears while the awaited port probe is in flight.
+and origin binding, main frame, visible-window voice with explicit user
+consent, camera/combined/unknown denial, dialog wiring), `tests/r2-bootstrap.test.ts`
+(clean redirect/cookie/health exchange, foreign host/port capture, invalid
+Location, loop/redirect bounds, missing evidence, non-loopback rejection,
+end-to-end external reauthorization), `tests/r2-profile-privacy.test.ts` (real
+launcher scripts in disposable homes: new/existing owner-only profile, unsafe
+root/managed modes, wrong owner, launch boundary rechecks, root/parent symlink
+replacement, no data changes), `tests/r2-bounds.test.ts` (huge log/stream lines,
+log file cap and truncation markers, bounded tail and command hints, secret
+redaction across file/tail/console) and `tests/r2-rework.test.ts` (explicit
+cookie lifetime/scope and rollback after health or partial store failure,
+redaction across chunk/capture/log-suffix boundaries, unsupported/unidentifiable
+filesystem refusal before `mkdir` and at launch, explicit microphone consent
+policy/wiring). R1's console-update tests were extended with a race where a
+saved backend record appears while the awaited port probe is in flight.
 
 `npm run smoke:headless` additionally starts the real built main process under
 Xvfb with a sanitised environment (Windows interop removed from `PATH`, throw-away

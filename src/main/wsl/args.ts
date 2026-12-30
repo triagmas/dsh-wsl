@@ -42,9 +42,19 @@ export const WSL_EXE = 'wsl.exe';
  *
  * Exit codes: 64 malformed argument, 65 unusable workspace, 66 unsafe isolation
  * root, 67 symlinked or missing isolation directory, 68 unsafe private state
- * (wrong owner or mode other than 0700 on an existing root/managed directory).
+ * (wrong owner, mode other than 0700, or a filesystem whose effective privacy
+ * cannot be verified on an existing root/managed directory).
  */
 const PRIVATE_DIR_CHECK = [
+  // Mode 0700 is only meaningful on a filesystem whose ownership/mode
+  // enforcement we can trust. DrvFS/ACL, network, FUSE and unknown mounts are
+  // refused instead of reporting a profile as private when it may not be.
+  'check_private_fs() {',
+  'p="$1"; label="$2";',
+  'fs=$(stat -f -c %T "$p" 2>/dev/null) || { echo "wsl-web-shell: could not verify the filesystem holding $label; unsupported or unverified storage is refused (DrvFS/ACL cannot be proven private)" >&2; exit 68; };',
+  'case "$fs" in ext2/ext3|ext3|ext4|xfs|btrfs|f2fs|tmpfs|zfs|jfs|reiserfs|nilfs2|overlay) ;;',
+  '*) echo "wsl-web-shell: $label is on unsupported filesystem $fs; owner-only (mode 700) privacy cannot be verified (DrvFS/ACL/network filesystems are refused)" >&2; exit 68;; esac;',
+  '};',
   'check_private_dir() {',
   'p="$1"; label="$2";',
   'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "wsl-web-shell: $label is missing or a symlink" >&2; exit 67; fi;',
@@ -52,6 +62,7 @@ const PRIVATE_DIR_CHECK = [
   'mode=$(stat -c %a "$p" 2>/dev/null) || { echo "wsl-web-shell: could not verify $label ownership and permissions; owner-only (mode 700) is required" >&2; exit 68; };',
   'if [ "$owner" != "$(id -u)" ]; then echo "wsl-web-shell: $label is not owned by the current user; owner-only (mode 700) is required" >&2; exit 68; fi;',
   'if [ "$mode" != "700" ]; then echo "wsl-web-shell: $label must be owner-only (mode 700); refusing unsafe permissions. Fix the directory mode manually or move it to a filesystem that presents owner-only directories (DrvFS/ACL may not)" >&2; exit 68; fi;',
+  'check_private_fs "$p" "$label";',
   '};',
 ];
 
@@ -138,6 +149,10 @@ export const PREPARE_ISOLATION_SCRIPT = [
   'if [ -n "$base" ]; then home_real=$(cd "$HOME" && pwd -P) || exit 67; walked="$HOME"; expected="$home_real/$rel"; else walked=""; expected="/$rel"; fi;',
   'for seg in $(printf "%s" "$rel" | tr "/" " "); do walked="$walked/$seg"; if [ -L "$walked" ]; then echo "wsl-web-shell: symlink in isolation path" >&2; exit 67; fi; done;',
   'if [ -n "$base" ]; then [ "$expected" = "$home_real" ] && { echo "wsl-web-shell: isolation root must not be the home directory" >&2; exit 66; }; fi;',
+  // Check the storage that will hold a not-yet-existing root before creating
+  // anything, so an unsupported filesystem is refused without leaving dirs.
+  'probe="$expected"; while [ ! -d "$probe" ]; do probe=$(dirname "$probe"); done;',
+  'check_private_fs "$probe" "isolation storage";',
   'umask 077;',
   'mkdir -p "$expected" || exit 70;',
   '[ ! -L "$expected" ] || { echo "wsl-web-shell: isolation root is a symlink" >&2; exit 67; };',

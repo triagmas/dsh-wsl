@@ -10,6 +10,7 @@
 import {
   BrowserWindow,
   WebContentsView,
+  dialog,
   screen,
   session,
   shell,
@@ -25,6 +26,8 @@ import {
   decideNavigation,
   decidePermission,
   decideWindowOpen,
+  microphoneRequestEligible,
+  type PermissionContext,
 } from '../core/navigation.js';
 import type { WindowEventContext, WindowEventName, WindowSurface } from '../core/diagnostics.js';
 import { TurnWatcher } from '../core/turn-notify.js';
@@ -323,6 +326,10 @@ export class Windows {
       if (snapshot !== null) this.turnWatcher.observe(snapshot);
     });
 
+    // A new backend view never inherits microphone consent or a prompt from an
+    // older page.
+    this.microphoneGrant = null;
+    this.microphonePrompt = null;
     this.backendView = view;
     this.options.log.info('webui surface created');
     this.attachBackendView(view);
@@ -331,6 +338,8 @@ export class Windows {
 
   private destroyBackendView(): void {
     this.turnWatcher.reset();
+    this.microphoneGrant = null;
+    this.microphonePrompt = null;
     const view = this.backendView;
     this.backendView = null;
     this.layoutLogged = false;
@@ -510,6 +519,10 @@ export class Windows {
   }
 
   private backendSession: Session | null = null;
+  /** Explicit microphone consent bound to one backend WebContents and origin. */
+  private microphoneGrant: { contents: WebContents; origin: string } | null = null;
+  /** One in-flight explicit consent dialog shared by concurrent requests. */
+  private microphonePrompt: { contents: WebContents; promise: Promise<boolean> } | null = null;
 
   /**
    * Harden the shared session: deny permissions outside the allowlist.
@@ -520,7 +533,7 @@ export class Windows {
     if (this.backendSession !== null) return this.backendSession;
     const backendSession = session.fromPartition(PARTITION);
     backendSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
-      callback(this.permissionAllowed(webContents, permission, details, null));
+      this.handlePermissionRequest(webContents, permission, details, callback);
     });
     backendSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) =>
       this.permissionAllowed(webContents, permission, details, requestingOrigin),
@@ -534,11 +547,25 @@ export class Windows {
     return backendSession;
   }
 
+  private hasMicrophoneConsent(webContents: WebContents | null, origin: string): boolean {
+    const grant = this.microphoneGrant;
+    const backend = this.backendView;
+    return (
+      grant !== null &&
+      grant.origin === origin &&
+      grant.contents === webContents &&
+      backend !== null &&
+      backend.webContents === webContents &&
+      webContents !== null &&
+      !webContents.isDestroyed()
+    );
+  }
+
   /**
-   * Recompute the trust boundary on every request: the exact active origin, the
-   * current backend view's WebContents, and whether the app window is visible.
-   * Electron exposes no user-gesture flag here, so the visible-window and frame
-   * checks are the enforceable context.
+   * Permission checks are synchronous and never show UI. Microphone access is
+   * allowed only after the user explicitly allowed it for this exact view and
+   * origin; fullscreen and sanitized clipboard writes use the trusted-origin
+   * rules as before.
    */
   private permissionAllowed(
     webContents: WebContents | null,
@@ -547,14 +574,122 @@ export class Windows {
     requestingOrigin: string | null,
   ): boolean {
     const backend = this.backendView;
+    const activeOrigin = this.options.origin();
     return decidePermission({
       permission,
       details,
-      activeOrigin: this.options.origin(),
+      activeOrigin,
       fromBackendContents: backend !== null && webContents === backend.webContents,
       windowVisible: this.isMainVisible(),
       requestingOrigin,
+      userConsent: this.hasMicrophoneConsent(webContents, activeOrigin),
     });
+  }
+
+  /**
+   * Permission requests use the same trust boundary, but a microphone request
+   * from the trusted visible voice scenario shows an explicit Allow/Deny dialog
+   * (Deny is the default and cancel action). Only a user click can establish the
+   * grant; the trusted context is revalidated after the dialog resolves.
+   */
+  private handlePermissionRequest(
+    webContents: WebContents,
+    permission: string,
+    details: unknown,
+    callback: (permissionGranted: boolean) => void,
+  ): void {
+    const backend = this.backendView;
+    const activeOrigin = this.options.origin();
+    const base = {
+      permission,
+      details,
+      activeOrigin,
+      fromBackendContents: backend !== null && webContents === backend.webContents,
+      windowVisible: this.isMainVisible(),
+      requestingOrigin: null,
+    };
+    const alreadyGranted = this.hasMicrophoneConsent(webContents, activeOrigin);
+    if (permission !== 'media' || alreadyGranted) {
+      callback(decidePermission({ ...base, userConsent: alreadyGranted }));
+      return;
+    }
+    if (!microphoneRequestEligible(base)) {
+      callback(false);
+      return;
+    }
+    const pending = this.microphonePrompt;
+    if (pending !== null) {
+      if (pending.contents !== webContents) {
+        callback(false);
+        return;
+      }
+      void pending.promise.then(
+        (granted) => callback(granted),
+        () => callback(false),
+      );
+      return;
+    }
+    const promise = this.askMicrophoneConsent(webContents, base);
+    this.microphonePrompt = { contents: webContents, promise };
+    void promise.then(
+      (granted) => {
+        if (this.microphonePrompt?.promise === promise) this.microphonePrompt = null;
+        callback(granted);
+      },
+      () => {
+        if (this.microphonePrompt?.promise === promise) this.microphonePrompt = null;
+        callback(false);
+      },
+    );
+  }
+
+  private async askMicrophoneConsent(
+    webContents: WebContents,
+    base: Omit<PermissionContext, 'userConsent'>,
+  ): Promise<boolean> {
+    const parent = this.mainWindow;
+    if (parent === null || webContents.isDestroyed()) return false;
+    this.options.log.info('microphone permission requested; waiting for explicit user decision');
+    let response: { response: number };
+    try {
+      response = await dialog.showMessageBox(parent, {
+        type: 'question',
+        buttons: ['Allow microphone', 'Deny'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+        title: 'DSH WSL microphone access',
+        message: 'Allow this WebUI to use the microphone?',
+        detail: `Only the local WebUI at ${base.activeOrigin} is asking. Allow only if you started voice input.`,
+      });
+    } catch {
+      this.options.log.warn('microphone permission prompt failed');
+      return false;
+    }
+    if (response.response !== 0) {
+      this.options.log.info('microphone permission denied by user');
+      return false;
+    }
+    const backend = this.backendView;
+    const origin = this.options.origin();
+    if (
+      backend === null ||
+      webContents.isDestroyed() ||
+      backend.webContents !== webContents ||
+      origin !== base.activeOrigin ||
+      !microphoneRequestEligible({
+        ...base,
+        activeOrigin: origin,
+        fromBackendContents: backend.webContents === webContents,
+        windowVisible: this.isMainVisible(),
+      })
+    ) {
+      this.options.log.warn('microphone permission decision discarded because the trusted WebUI context changed');
+      return false;
+    }
+    this.microphoneGrant = { contents: webContents, origin: base.activeOrigin };
+    this.options.log.info('microphone permission granted by user');
+    return true;
   }
 
   showMain(): void {
@@ -739,6 +874,14 @@ export class Windows {
   async loadBackend(origin: string, options: LoadBackendOptions = {}): Promise<void> {
     const view = this.ensureBackendView();
     const contents = view.webContents;
+    // Explicit consent belongs to one backend session/origin, not to a reload,
+    // recovery or a new origin.
+    if (
+      options.force === true ||
+      (this.microphoneGrant !== null && this.microphoneGrant.origin !== origin)
+    ) {
+      this.microphoneGrant = null;
+    }
     const target = `${origin}/`;
     const current = contents.getURL();
     const alreadyThere = current === target || current === origin;

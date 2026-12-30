@@ -1,5 +1,6 @@
 /** Decoding and parsing helpers for `wsl.exe` and backend output. */
 import { PID_MARKER } from './args.js';
+import { redactSecretsTracked } from '../backend/urls.js';
 
 /**
  * `wsl.exe` writes UTF-16LE. Detect it by looking for the NUL pattern that
@@ -243,10 +244,20 @@ export class BoundedByteBuffer {
   }
 }
 
-/** Bounded character tail with an explicit truncation marker. */
+/**
+ * Bounded character tail with an explicit truncation marker.
+ *
+ * Redaction runs before the tail is shortened, so dropping the oldest
+ * characters can never remove the identifying `Bearer ` / `key=` / `?token=`
+ * prefix while keeping the secret value. A token split across chunks is
+ * tracked: once its prefix is redacted at a chunk boundary, continuation
+ * characters in later chunks are dropped instead of leaking the suffix.
+ */
 export class BoundedTextTail {
+  private static readonly PROCESS_SLICE = 16 * 1024;
   private text = '';
   private dropped = 0;
+  private continuation: RegExp | null = null;
 
   constructor(
     private readonly maxLength = 4000,
@@ -255,18 +266,24 @@ export class BoundedTextTail {
 
   push(chunk: string): void {
     if (chunk.length === 0) return;
-    if (chunk.length >= this.maxLength) {
-      this.dropped += this.text.length + chunk.length - this.maxLength;
-      this.text = chunk.slice(-this.maxLength);
-      return;
-    }
-    const combined = this.text + chunk;
-    if (combined.length > this.maxLength) {
-      const excess = combined.length - this.maxLength;
-      this.dropped += excess;
-      this.text = combined.slice(-this.maxLength);
-    } else {
-      this.text = combined;
+    for (let offset = 0; offset < chunk.length; offset += BoundedTextTail.PROCESS_SLICE) {
+      let slice = chunk.slice(offset, offset + BoundedTextTail.PROCESS_SLICE);
+      if (this.continuation !== null) {
+        let start = 0;
+        while (start < slice.length && this.continuation.test(slice[start] as string)) start += 1;
+        if (start > 0) this.dropped += start;
+        slice = slice.slice(start);
+        if (slice.length === 0) continue;
+        this.continuation = null;
+      }
+      const tracked = redactSecretsTracked(`${this.text}${slice}`);
+      this.text = tracked.text;
+      this.continuation = tracked.tailContinuation;
+      if (this.text.length > this.maxLength) {
+        const excess = this.text.length - this.maxLength;
+        this.dropped += excess;
+        this.text = this.text.slice(-this.maxLength);
+      }
     }
   }
 
