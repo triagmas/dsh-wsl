@@ -7,7 +7,16 @@
  * settings windows are app-owned local pages with tiny, explicit preload
  * bridges.
  */
-import { BrowserWindow, WebContentsView, screen, session, shell, type Session } from 'electron';
+import {
+  BrowserWindow,
+  WebContentsView,
+  dialog,
+  screen,
+  session,
+  shell,
+  type Session,
+  type WebContents,
+} from 'electron';
 import { join } from 'node:path';
 import type { Logger } from '../core/logger.js';
 import type { ShellStatus, VersionSnapshot } from '../../shared/types.js';
@@ -17,6 +26,8 @@ import {
   decideNavigation,
   decidePermission,
   decideWindowOpen,
+  microphoneRequestEligible,
+  type PermissionContext,
 } from '../core/navigation.js';
 import type { WindowEventContext, WindowEventName, WindowSurface } from '../core/diagnostics.js';
 import { TurnWatcher } from '../core/turn-notify.js';
@@ -298,14 +309,22 @@ export class Windows {
 
     contents.on('render-process-gone', (_event, details) => {
       this.options.log.error(`renderer gone: ${details.reason}`);
+      this.invalidateDocumentConsent('renderer gone');
       this.turnWatcher.reset();
       this.options.onRendererGone(details.reason);
     });
 
     // Full page navigations (reload, backend switch) replace the document: a
-    // turn state from the old page must not be mistaken for a finished turn.
+    // turn state and microphone consent from the old page must not carry over.
     contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-      if (isMainFrame && !isInPlace) this.turnWatcher.reset();
+      if (isMainFrame && !isInPlace) {
+        this.turnWatcher.reset();
+        this.invalidateDocumentConsent('document navigation');
+      }
+    });
+
+    contents.on('destroyed', () => {
+      this.invalidateDocumentConsent('backend view destroyed');
     });
 
     // Scoped to this WebContents, so only the backend page's observer preload
@@ -315,6 +334,10 @@ export class Windows {
       if (snapshot !== null) this.turnWatcher.observe(snapshot);
     });
 
+    // A new backend view never inherits microphone consent or a prompt from an
+    // older page.
+    this.invalidateDocumentConsent('backend view created');
+    this.backendOrigin = null;
     this.backendView = view;
     this.options.log.info('webui surface created');
     this.attachBackendView(view);
@@ -323,6 +346,8 @@ export class Windows {
 
   private destroyBackendView(): void {
     this.turnWatcher.reset();
+    this.invalidateDocumentConsent('backend view destroyed');
+    this.backendOrigin = null;
     const view = this.backendView;
     this.backendView = null;
     this.layoutLogged = false;
@@ -502,6 +527,33 @@ export class Windows {
   }
 
   private backendSession: Session | null = null;
+  /** Monotonic generation of the current backend document (reload/navigation). */
+  private documentGeneration = 0;
+  /** Last origin this window started loading; used to detect an origin change. */
+  private backendOrigin: string | null = null;
+  /** Explicit microphone consent bound to one backend document and origin. */
+  private microphoneGrant: {
+    contents: WebContents;
+    origin: string;
+    generation: number;
+  } | null = null;
+  /** One in-flight explicit consent dialog shared by concurrent requests. */
+  private microphonePrompt: {
+    contents: WebContents;
+    origin: string;
+    generation: number;
+    promise: Promise<boolean>;
+  } | null = null;
+
+  /** Any reload, navigation, recovery, origin change or view replacement. */
+  private invalidateDocumentConsent(reason: string): void {
+    this.documentGeneration += 1;
+    if (this.microphoneGrant !== null || this.microphonePrompt !== null) {
+      this.options.log.debug(`microphone consent invalidated (${reason})`);
+    }
+    this.microphoneGrant = null;
+    this.microphonePrompt = null;
+  }
 
   /**
    * Harden the shared session: deny permissions outside the allowlist.
@@ -511,11 +563,11 @@ export class Windows {
   configureSession(): Session {
     if (this.backendSession !== null) return this.backendSession;
     const backendSession = session.fromPartition(PARTITION);
-    backendSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
-      callback(decidePermission(permission, details));
+    backendSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      this.handlePermissionRequest(webContents, permission, details, callback);
     });
-    backendSession.setPermissionCheckHandler((_webContents, permission, _origin, details) =>
-      decidePermission(permission, details),
+    backendSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) =>
+      this.permissionAllowed(webContents, permission, details, requestingOrigin),
     );
     backendSession.on('will-download', (event) => {
       // Downloads from backend content are not part of the product.
@@ -524,6 +576,171 @@ export class Windows {
     });
     this.backendSession = backendSession;
     return backendSession;
+  }
+
+  private hasMicrophoneConsent(webContents: WebContents | null, origin: string): boolean {
+    const grant = this.microphoneGrant;
+    const backend = this.backendView;
+    return (
+      grant !== null &&
+      grant.generation === this.documentGeneration &&
+      grant.origin === origin &&
+      grant.contents === webContents &&
+      backend !== null &&
+      backend.webContents === webContents &&
+      webContents !== null &&
+      !webContents.isDestroyed()
+    );
+  }
+
+  /**
+   * Permission checks are synchronous and never show UI. Microphone access is
+   * allowed only after the user explicitly allowed it for this exact view and
+   * origin; fullscreen and sanitized clipboard writes use the trusted-origin
+   * rules as before.
+   */
+  private permissionAllowed(
+    webContents: WebContents | null,
+    permission: string,
+    details: unknown,
+    requestingOrigin: string | null,
+  ): boolean {
+    const backend = this.backendView;
+    const activeOrigin = this.options.origin();
+    return decidePermission({
+      permission,
+      details,
+      activeOrigin,
+      fromBackendContents: backend !== null && webContents === backend.webContents,
+      windowVisible: this.isMainVisible(),
+      requestingOrigin,
+      userConsent: this.hasMicrophoneConsent(webContents, activeOrigin),
+    });
+  }
+
+  /**
+   * Permission requests use the same trust boundary, but a microphone request
+   * from the trusted visible voice scenario shows an explicit Allow/Deny dialog
+   * (Deny is the default and cancel action). Only a user click can establish the
+   * grant; the trusted context is revalidated after the dialog resolves.
+   */
+  private handlePermissionRequest(
+    webContents: WebContents,
+    permission: string,
+    details: unknown,
+    callback: (permissionGranted: boolean) => void,
+  ): void {
+    const backend = this.backendView;
+    const activeOrigin = this.options.origin();
+    if (
+      (this.microphonePrompt !== null && this.microphonePrompt.origin !== activeOrigin) ||
+      (this.microphoneGrant !== null && this.microphoneGrant.origin !== activeOrigin)
+    ) {
+      this.invalidateDocumentConsent('origin changed');
+    }
+    const generation = this.documentGeneration;
+    const base = {
+      permission,
+      details,
+      activeOrigin,
+      fromBackendContents: backend !== null && webContents === backend.webContents,
+      windowVisible: this.isMainVisible(),
+      requestingOrigin: null,
+    };
+    const alreadyGranted = this.hasMicrophoneConsent(webContents, activeOrigin);
+    if (permission !== 'media' || alreadyGranted) {
+      callback(decidePermission({ ...base, userConsent: alreadyGranted }));
+      return;
+    }
+    if (!microphoneRequestEligible(base)) {
+      callback(false);
+      return;
+    }
+    const currentDocument = (): boolean =>
+      this.documentGeneration === generation &&
+      this.options.origin() === activeOrigin &&
+      this.backendView?.webContents === webContents &&
+      !webContents.isDestroyed();
+    const pending = this.microphonePrompt;
+    if (
+      pending !== null &&
+      pending.contents === webContents &&
+      pending.origin === activeOrigin &&
+      pending.generation === generation
+    ) {
+      void pending.promise.then(
+        (granted) => callback(granted && currentDocument()),
+        () => callback(false),
+      );
+      return;
+    }
+    if (pending !== null) {
+      // A new document must not share an older page's still-open prompt.
+      this.microphonePrompt = null;
+    }
+    const promise = this.askMicrophoneConsent(webContents, base, generation);
+    this.microphonePrompt = { contents: webContents, origin: activeOrigin, generation, promise };
+    void promise.then(
+      (granted) => {
+        if (this.microphonePrompt?.promise === promise) this.microphonePrompt = null;
+        callback(granted && currentDocument());
+      },
+      () => {
+        if (this.microphonePrompt?.promise === promise) this.microphonePrompt = null;
+        callback(false);
+      },
+    );
+  }
+
+  private async askMicrophoneConsent(
+    webContents: WebContents,
+    base: Omit<PermissionContext, 'userConsent'>,
+    generation: number,
+  ): Promise<boolean> {
+    const parent = this.mainWindow;
+    if (parent === null || webContents.isDestroyed()) return false;
+    this.options.log.info('microphone permission requested; waiting for explicit user decision');
+    let response: { response: number };
+    try {
+      response = await dialog.showMessageBox(parent, {
+        type: 'question',
+        buttons: ['Allow microphone', 'Deny'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+        title: 'DSH WSL microphone access',
+        message: 'Allow this WebUI to use the microphone?',
+        detail: `Only the local WebUI at ${base.activeOrigin} is asking. Allow only if you started voice input.`,
+      });
+    } catch {
+      this.options.log.warn('microphone permission prompt failed');
+      return false;
+    }
+    if (response.response !== 0) {
+      this.options.log.info('microphone permission denied by user');
+      return false;
+    }
+    const backend = this.backendView;
+    const origin = this.options.origin();
+    if (
+      this.documentGeneration !== generation ||
+      backend === null ||
+      webContents.isDestroyed() ||
+      backend.webContents !== webContents ||
+      origin !== base.activeOrigin ||
+      !microphoneRequestEligible({
+        ...base,
+        activeOrigin: origin,
+        fromBackendContents: backend.webContents === webContents,
+        windowVisible: this.isMainVisible(),
+      })
+    ) {
+      this.options.log.warn('microphone permission decision discarded because the trusted WebUI context changed');
+      return false;
+    }
+    this.microphoneGrant = { contents: webContents, origin: base.activeOrigin, generation };
+    this.options.log.info('microphone permission granted by user');
+    return true;
   }
 
   showMain(): void {
@@ -711,6 +928,16 @@ export class Windows {
     const target = `${origin}/`;
     const current = contents.getURL();
     const alreadyThere = current === target || current === origin;
+    const originChanged = this.backendOrigin !== null && this.backendOrigin !== origin;
+    // Explicit consent belongs to one backend document: a forced reload,
+    // recovery, new navigation or origin change invalidates every pending and
+    // recorded decision before the old page can answer again.
+    if (options.force === true || originChanged || !alreadyThere) {
+      this.invalidateDocumentConsent(
+        options.force === true ? 'forced reload' : originChanged ? 'origin change' : 'document load',
+      );
+    }
+    this.backendOrigin = origin;
     if (alreadyThere && options.force !== true) return;
     this.turnWatcher.reset();
     if (this.loadInFlight !== null) {

@@ -5,7 +5,12 @@
  * configured loopback origin. External HTTPS links may leave to the system
  * browser, but never localhost, LAN or literal IP targets.
  */
-import { isAllowedNavigation, isSafeExternalUrl } from '../backend/urls.js';
+import {
+  isAllowedNavigation,
+  isSameLoopbackOrigin,
+  isSafeExternalUrl,
+  parseLoopbackOrigin,
+} from '../backend/urls.js';
 
 export type NavigationDecision =
   | { action: 'allow' }
@@ -84,26 +89,95 @@ export function decideExternalHandoff(context: ExternalHandoffContext): External
 
 const ALLOWED_PERMISSIONS = new Set(['fullscreen', 'clipboard-sanitized-write']);
 
+export interface PermissionContext {
+  permission: string;
+  details: unknown;
+  /** Exact active loopback origin, recomputed at request time. */
+  activeOrigin: string;
+  /** True only for the single trusted backend WebContents. */
+  fromBackendContents: boolean;
+  windowVisible: boolean;
+  /** Electron permission check handler origin, or null for request handler. */
+  requestingOrigin: string | null;
+  /**
+   * True only after the user explicitly allowed the microphone for this exact
+   * backend view and origin. A visible window alone is never consent.
+   */
+  userConsent: boolean;
+}
+
+type PermissionBaseContext = Omit<PermissionContext, 'userConsent'>;
+
 /** Media kinds from either Electron permission detail shape, without trusting it. */
-function requestedMediaKinds(details: unknown): string[] {
-  if (typeof details !== 'object' || details === null) return [];
-  const record = details as { mediaTypes?: unknown; mediaType?: unknown };
-  if (Array.isArray(record.mediaTypes)) {
-    return record.mediaTypes.filter((kind): kind is string => typeof kind === 'string');
+function requestedMediaKinds(record: Record<string, unknown>): string[] | null {
+  let kinds: string[] = [];
+  if (record.mediaTypes !== undefined) {
+    if (!Array.isArray(record.mediaTypes)) return null;
+    if (!record.mediaTypes.every((kind): kind is string => typeof kind === 'string')) return null;
+    kinds = record.mediaTypes as string[];
   }
-  return typeof record.mediaType === 'string' ? [record.mediaType] : [];
+  if (record.mediaType !== undefined) {
+    if (typeof record.mediaType !== 'string') return null;
+    kinds.push(record.mediaType);
+  }
+  return kinds;
+}
+
+/** Shared binding checks: trusted WebContents, exact origin and main frame. */
+function trustedPermissionDetails(context: PermissionBaseContext): Record<string, unknown> | null {
+  if (typeof context !== 'object' || context === null) return null;
+  if (context.fromBackendContents !== true) return null;
+  if (typeof context.activeOrigin !== 'string') return null;
+  const active = parseLoopbackOrigin(context.activeOrigin);
+  if (active === null) return null;
+  if (typeof context.permission !== 'string') return null;
+  if (typeof context.details !== 'object' || context.details === null || Array.isArray(context.details)) {
+    return null;
+  }
+  const details = context.details as Record<string, unknown>;
+  if (details.isMainFrame !== true) return null;
+  if (typeof details.requestingUrl !== 'string') return null;
+  // Only the same exact origin, no credentials and no other host/port/scheme.
+  if (!isSameLoopbackOrigin(details.requestingUrl, context.activeOrigin)) return null;
+  if (context.requestingOrigin !== null) {
+    if (typeof context.requestingOrigin !== 'string' || context.requestingOrigin !== context.activeOrigin) {
+      return null;
+    }
+  }
+  if (details.securityOrigin !== undefined) {
+    if (typeof details.securityOrigin !== 'string' || details.securityOrigin !== context.activeOrigin) return null;
+  }
+  if (details.embeddingOrigin !== undefined) {
+    if (typeof details.embeddingOrigin !== 'string' || details.embeddingOrigin !== context.activeOrigin) return null;
+  }
+  return details;
 }
 
 /**
- * Permission requests come from backend content, so the allowlist stays tiny:
- * fullscreen, sanitized clipboard writes and the microphone for the WebUI's own
- * voice input. Camera, geolocation, notifications and device access stay denied.
+ * True when a request is the trusted loopback microphone-only voice scenario
+ * that the app may ask the user about. It never grants access by itself.
  */
-export function decidePermission(permission: string, details?: unknown): boolean {
-  if (ALLOWED_PERMISSIONS.has(permission)) return true;
-  if (permission !== 'media') return false;
+export function microphoneRequestEligible(context: PermissionBaseContext): boolean {
+  const details = trustedPermissionDetails(context);
+  if (details === null) return false;
+  if (context.permission !== 'media') return false;
+  if (context.windowVisible !== true) return false;
   const kinds = requestedMediaKinds(details);
-  // Voice input only needs the microphone; a camera request is not part of the
-  // product, so a combined request is refused as a whole.
-  return kinds.includes('audio') && !kinds.includes('video');
+  if (kinds === null || kinds.length === 0) return false;
+  // A camera request or an unknown kind refuses the whole request.
+  return kinds.every((kind) => kind === 'audio');
+}
+
+/**
+ * Permission requests belong only to the single trusted backend WebContents on
+ * the exact active loopback origin, in the main frame. The allowlist stays tiny:
+ * fullscreen, sanitized clipboard writes and the microphone. Microphone access
+ * additionally requires the explicit user consent recorded by the visible
+ * permission dialog; a merely visible window is not consent. Camera,
+ * geolocation, notifications and device access stay denied.
+ */
+export function decidePermission(context: PermissionContext): boolean {
+  if (trustedPermissionDetails(context) === null) return false;
+  if (ALLOWED_PERMISSIONS.has(context.permission)) return true;
+  return microphoneRequestEligible(context) && context.userConsent === true;
 }

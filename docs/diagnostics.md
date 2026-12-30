@@ -34,6 +34,34 @@ splash screen both offer "Open log folder" / "Open profile folder".
 Launch tokens, cookies, prompt or workspace content, and local user directories
 (they are redacted). Logs are plain text and can be attached to a bug report.
 
+## Bounds and redaction
+
+- The log file is capped at 2 MiB. When a new line would cross the cap, the oldest
+  bytes are trimmed at a line boundary, `[earlier log truncated]` is written at
+  the top, and the newest lines are kept.
+- One diagnostic message is redacted and then capped with a
+  `[truncated N chars]` marker, so a single huge line cannot grow the log or
+  console output without bound. `tail` reads only a bounded suffix of the file;
+  if that suffix starts mid-line (for example inside a legacy raw token), the
+  possibly-partial first line is dropped before redaction and display.
+- Known sensitive shapes are redacted as `[redacted]`: startup/query tokens,
+  Bearer/Basic authorization values, known provider key shapes, and token,
+  api-key, secret and password fields in key/value, JSON or environment form.
+  Redaction happens before truncation on every diagnostic path, including the
+  stderr tail, command hints, log file and UI display; a streamed tail tracks a
+  secret split across chunks and swallows its continuation, including quoted
+  JSON/key-value values crossing chunk or retained-tail boundaries, and an
+  unclosed quoted value fails closed through the end of its line. This is a
+  finite known-shape filter, not a promise to detect every possible secret;
+  never put real credentials in reports.
+- Backend stream lines keep at most 8192 characters plus a truncation marker;
+  collected lines keep at most 2000 lines and 512 KiB with an `[output truncated: ...]`
+  marker; the stderr tail keeps 4000 characters plus `[stderr truncated ...]`;
+  command captures keep the newest 256 KiB per stream, a truncated capture
+  drops its possibly-partial first line before any hint is built, and oversized
+  error hints are redacted before capping and preserve the last error line.
+  Controlled overflow is logged as a warning.
+
 ## When something looks wrong
 
 1. Check the status line in the footer bar: `Connected` means the app's own backend

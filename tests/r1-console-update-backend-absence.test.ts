@@ -308,6 +308,37 @@ describe('R1 persisted record revalidation race', () => {
   });
 });
 
+describe('R1 no-backend boundary rechecks persisted proof after the port probe', () => {
+  it('fails closed when a saved backend record appears while the port is being probed', async () => {
+    const registry = createMemoryRegistry();
+    const lateRecord: OwnedServerRecord = { ...record, port: FALLBACK_PORT, pid: RECORDED_PID + 1 };
+    let probes = 0;
+    const harness = createHarness({
+      config: { port: PORT },
+      registry,
+      portState: () => {
+        probes += 1;
+        registry.write(lateRecord);
+        return 'free';
+      },
+    });
+    const supervisor = new Supervisor(harness.deps);
+    const snapshot = supervisor.backendIdentity();
+    expect(snapshot.kind).toBe('none');
+
+    await expect(supervisor.suspendForUpdate(snapshot)).rejects.toThrow(
+      /changed after the update window|saved backend could not be confirmed/i,
+    );
+
+    expect(probes).toBe(1);
+    expect(registry.read()).toEqual(lateRecord);
+    expect(supervisor.state).toBe('CHECKING');
+    expect(harness.wsl.starts).toHaveLength(0);
+    expect(harness.wsl.signals).toHaveLength(0);
+    expect(harness.wsl.servers).toHaveLength(0);
+  });
+});
+
 describe('R1 console update after a persisted backend is proven absent', () => {
   it('offers and runs the console for a proven no-backend target', async () => {
     const persisted: OwnedServerRecord = { ...record, port: FALLBACK_PORT };

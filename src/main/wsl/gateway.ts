@@ -13,7 +13,10 @@ import type { Logger } from '../core/logger.js';
 import type { ProcessProbeOutcome, SignalOutcome } from './output.js';
 import { parseDshVersion } from '../core/versions.js';
 import { describeError } from '../core/diagnostics.js';
+import { redactSecrets } from '../backend/urls.js';
 import {
+  BoundedByteBuffer,
+  BoundedTextTail,
   decodeWslOutput,
   LineBuffer,
   parseDistroList,
@@ -52,17 +55,20 @@ import {
 
 /**
  * Exit statuses the launch wrapper can return before `exec`: its own
- * validation failures (64-67) plus shell execution failures (126/127). Only
- * these, when observed before any PID marker, count as explicit startup
- * failure evidence. Any other launcher close (for example a disconnect or a
- * close caused by `stop()`) is not proof that the Linux backend never started.
+ * validation failures (64-68, including unsafe existing profile permissions)
+ * plus shell execution failures (126/127). Only these, when observed before any
+ * PID marker, count as explicit startup failure evidence. Any other launcher
+ * close (for example a disconnect or a close caused by `stop()`) is not proof
+ * that the Linux backend never started.
  */
-const WRAPPER_STARTUP_FAILURE_CODES = new Set([64, 65, 66, 67, 126, 127]);
+const WRAPPER_STARTUP_FAILURE_CODES = new Set([64, 65, 66, 67, 68, 126, 127]);
 
 export interface CommandResult {
   code: number | null;
   stdout: string;
   stderr: string;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
 }
 
 export interface WslGatewayOptions {
@@ -82,6 +88,57 @@ export interface WslGatewayOptions {
 
 /** Budget for reading the cgroup of the backend the app is attached to. */
 const MANAGED_TIMEOUT_MS = 30_000;
+
+/** Bounded process-output and backend-capture limits (R2 / P2-4). */
+const MAX_COMMAND_CAPTURE_BYTES = 256 * 1024;
+const MAX_ERROR_HINT_CHARS = 800;
+const MAX_COLLECTED_LINES = 2000;
+const MAX_COLLECTED_CHARS = 512 * 1024;
+const MAX_STDERR_TAIL_CHARS = 4000;
+const LINE_FEED_SLICE = 16 * 1024;
+
+/** Redact first, then cap a UI hint to its newest `max` characters. */
+function capHint(text: string, max = MAX_ERROR_HINT_CHARS): string | null {
+  const redacted = redactSecrets(text).trim();
+  if (redacted === '') return null;
+  if (redacted.length <= max) return redacted;
+  return `…${redacted.slice(-(max - 1))}`;
+}
+
+/**
+ * Choose the stream an error hint should describe. If that stream's bounded
+ * byte capture dropped earlier bytes, its first retained line can start in the
+ * middle of a secret or command line whose identifying prefix is gone. Fail
+ * closed on that fragment by dropping through the first newline before any
+ * hint is built; complete lines after it are still redacted and reported.
+ */
+function safeCommandHintSource(result: CommandResult): { text: string; truncated: boolean } {
+  if (result.stderr !== '') {
+    return { text: result.stderr, truncated: result.stderrTruncated === true };
+  }
+  return { text: result.stdout, truncated: result.stdoutTruncated === true };
+}
+
+function boundedCommandText(result: CommandResult): string {
+  const source = safeCommandHintSource(result);
+  if (!source.truncated) return source.text;
+  const newline = source.text.indexOf('\n');
+  return newline < 0 ? '' : source.text.slice(newline + 1);
+}
+
+function lastLinesHint(result: CommandResult, max = MAX_ERROR_HINT_CHARS): string | null {
+  return capHint(boundedCommandText(result).split(/\r?\n/).slice(-2).join(' '), max);
+}
+
+function wholeHint(result: CommandResult): string | null {
+  return capHint(boundedCommandText(result));
+}
+
+function lastLineHint(result: CommandResult, max = MAX_ERROR_HINT_CHARS): string | null {
+  const text = boundedCommandText(result).trim();
+  if (text === '') return null;
+  return capHint(text.split('\n').pop() ?? '', max);
+}
 
 /**
  * How long to wait for a killed WSL command to report its own exit.
@@ -137,8 +194,8 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         reject(error);
         return;
       }
-      const stdoutChunks: Buffer[] = [];
-      const stderrChunks: Buffer[] = [];
+      const stdoutBuffer = new BoundedByteBuffer(MAX_COMMAND_CAPTURE_BYTES);
+      const stderrBuffer = new BoundedByteBuffer(MAX_COMMAND_CAPTURE_BYTES);
       let settled = false;
       let timedOut = false;
       let graceTimer: NodeJS.Timeout | undefined;
@@ -165,8 +222,8 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         }, terminationGraceMs);
       }, timeoutMs);
 
-      child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-      child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+      child.stdout.on('data', (chunk: Buffer) => stdoutBuffer.push(chunk));
+      child.stderr.on('data', (chunk: Buffer) => stderrBuffer.push(chunk));
       child.once('error', (error: NodeJS.ErrnoException) => {
         if (settled) return;
         settled = true;
@@ -189,6 +246,12 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         settled = true;
         clearTimeout(timer);
         if (graceTimer !== undefined) clearTimeout(graceTimer);
+        const droppedBytes = stdoutBuffer.droppedBytes + stderrBuffer.droppedBytes;
+        if (droppedBytes > 0) {
+          options.log.warn(
+            `WSL command output truncated: dropped ${droppedBytes} earlier bytes (capture is bounded to ${MAX_COMMAND_CAPTURE_BYTES} bytes per stream)`,
+          );
+        }
         if (timedOut) {
           reject(
             new ShellError('unexpected', 'A WSL command timed out.', 'The distribution may be unresponsive.'),
@@ -197,16 +260,18 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         }
         resolve({
           code,
-          stdout: stripAnsi(decodeWslOutput(Buffer.concat(stdoutChunks))),
-          stderr: stripAnsi(decodeWslOutput(Buffer.concat(stderrChunks))),
+          stdout: stripAnsi(decodeWslOutput(stdoutBuffer.toBuffer())),
+          stderr: stripAnsi(decodeWslOutput(stderrBuffer.toBuffer())),
+          stdoutTruncated: stdoutBuffer.droppedBytes > 0,
+          stderrTruncated: stderrBuffer.droppedBytes > 0,
         });
       });
     });
 
   const ensureSuccess = (result: CommandResult, message: string): CommandResult => {
     if (result.code !== 0) {
-      const detail = (result.stderr || result.stdout).trim().split('\n').slice(-2).join(' ');
-      throw new ShellError('unexpected', message, detail === '' ? null : detail);
+      const detail = lastLinesHint(result);
+      throw new ShellError('unexpected', message, detail);
     }
     return result;
   };
@@ -218,7 +283,7 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         throw new ShellError(
           'wsl-missing',
           'WSL did not report any distributions.',
-          (result.stderr || result.stdout).trim() || 'Run "wsl --install" and try again.',
+          wholeHint(result) ?? 'Run "wsl --install" and try again.',
         );
       }
       return parseDistroList(result.stdout);
@@ -246,7 +311,7 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         throw new ShellError(
           'unexpected',
           'The isolated backend environment could not be created inside WSL.',
-          (result.stderr || result.stdout).trim().split('\n').slice(-2).join(' ') || 'Check permissions of the runtime root in Settings.',
+          lastLinesHint(result) ?? 'Check permissions of the runtime root in Settings.',
         );
       }
       options.log.info(`isolated environment ready: ${result.stdout.trim().split('\n').pop() ?? root}`);
@@ -316,20 +381,39 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
       // real close event and never mark cleanup as proven.
       const spawned = typeof child.pid === 'number';
       const collected: string[] = [];
+      let collectedChars = 0;
+      let droppedLines = 0;
+      let droppedChars = 0;
+      let warnedOverflow = false;
       const listeners = new Set<(line: string) => void>();
       const stdoutBuffer = new LineBuffer();
       const stderrBuffer = new LineBuffer();
-      let stderrTail = '';
+      const stderrTail = new BoundedTextTail(MAX_STDERR_TAIL_CHARS, 'stderr');
       let resolvePid: (pid: number | null) => void = () => undefined;
       const pidPromise = new Promise<number | null>((resolve) => {
         resolvePid = resolve;
       });
       let pidSettled = false;
 
+      const noteTruncated = (reason: string): void => {
+        if (warnedOverflow) return;
+        warnedOverflow = true;
+        options.log.warn(`backend output truncated (${reason}); bounds applied`);
+      };
+
       const emit = (line: string): void => {
         if (line === '') return;
+        if (line.includes('[truncated ')) noteTruncated('line length');
         collected.push(line);
-        if (collected.length > 2000) collected.splice(0, collected.length - 2000);
+        collectedChars += line.length + 1;
+        while (collected.length > MAX_COLLECTED_LINES || collectedChars > MAX_COLLECTED_CHARS) {
+          const removed = collected.shift();
+          if (removed === undefined) break;
+          collectedChars -= removed.length + 1;
+          droppedLines += 1;
+          droppedChars += removed.length + 1;
+        }
+        if (droppedLines > 0) noteTruncated('collected line count/size');
         if (!pidSettled) {
           const marker = parsePidMarker(line);
           if (marker !== null) {
@@ -340,14 +424,20 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
         for (const listener of listeners) listener(line);
       };
 
+      const feed = (buffer: LineBuffer, chunk: string, render: (line: string) => string): void => {
+        for (let offset = 0; offset < chunk.length; offset += LINE_FEED_SLICE) {
+          for (const line of buffer.push(chunk.slice(offset, offset + LINE_FEED_SLICE))) emit(render(line));
+        }
+      };
+
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk: string) => {
-        for (const line of stdoutBuffer.push(chunk)) emit(stripAnsi(line));
+        feed(stdoutBuffer, chunk, (line) => stripAnsi(line));
       });
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (chunk: string) => {
-        stderrTail = `${stderrTail}${stripAnsi(chunk)}`.slice(-4000);
-        for (const line of stderrBuffer.push(chunk)) emit(`[stderr] ${stripAnsi(line)}`);
+        stderrTail.push(chunk);
+        feed(stderrBuffer, chunk, (line) => `[stderr] ${stripAnsi(line)}`);
       });
 
       // The child `close` event reports the Windows `wsl.exe` launcher's
@@ -377,6 +467,7 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
           // line is still recognised before the missing-marker path runs.
           for (const line of stdoutBuffer.flush()) emit(stripAnsi(line));
           for (const line of stderrBuffer.flush()) emit(`[stderr] ${stripAnsi(line)}`);
+          if (stderrTail.droppedChars > 0) noteTruncated('stderr tail');
           const startupFailed =
             !pidSettled && code !== null && WRAPPER_STARTUP_FAILURE_CODES.has(code);
           if (!pidSettled) {
@@ -393,7 +484,15 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
 
       return {
         pid: pidPromise,
-        lines: () => [...collected],
+        lines: () => {
+          const lines = [...collected];
+          if (droppedLines > 0) {
+            lines.unshift(
+              `[output truncated: dropped ${droppedLines} earlier lines (${droppedChars} chars)]`,
+            );
+          }
+          return lines;
+        },
         onLine(listener) {
           listeners.add(listener);
           return () => listeners.delete(listener);
@@ -406,7 +505,7 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
           child.kill();
           await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3_000))]);
         },
-        stderrTail: () => stderrTail,
+        stderrTail: () => stderrTail.toString(),
       };
     },
 
@@ -479,8 +578,10 @@ export function createWslGateway(options: WslGatewayOptions): WslGateway {
       if (result.code !== 0) {
         options.log.warn(`dsh --version did not report a version (code=${result.code ?? 'null'})`);
         // One stderr line is enough to tell a missing runtime from a bad CLI.
-        const tail = (result.stderr || result.stdout).trim().split('\n').pop();
-        if (tail !== undefined && tail !== '') options.log.debug(`dsh --version output: ${tail}`);
+        const tail = lastLineHint(result, 300);
+        if (tail !== null) {
+          options.log.debug(`dsh --version output: ${tail}`);
+        }
         return null;
       }
       const parsed = parseDshVersion(`${result.stdout}\n${result.stderr}`);
